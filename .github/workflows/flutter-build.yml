@@ -544,7 +544,7 @@ jobs:
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
         with:
           # Select the MSBuild process architecture; -p:Platform sets the MSI target.
           # Native ARM64 tools give the compiler more address space for PCH files
@@ -1214,7 +1214,23 @@ jobs:
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
             echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           fi
+          if [ "${{ inputs.desktop-test-artifacts }}" = "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          project = Path("flutter/macos/Runner.xcodeproj/project.pbxproj")
+          contents = project.read_text()
+          updated = contents.replace("ENABLE_HARDENED_RUNTIME = YES;", "ENABLE_HARDENED_RUNTIME = NO;")
+          if updated == contents:
+              raise SystemExit("Could not disable hardened runtime for the unsigned macOS test app")
+          project.write_text(updated)
+          PY
+          fi
           ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+
+      - name: Verify macOS desktop test app starts
+        if: ${{ inputs.desktop-test-artifacts }}
+        run: ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk --version
 
       - name: Test verified updates
         if: env.PUBLISH_UPDATE_METADATA == 'true'

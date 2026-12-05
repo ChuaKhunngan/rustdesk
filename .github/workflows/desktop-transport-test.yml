@@ -1,0 +1,14 @@
+name: Direct Transport Desktop Test
+
+on:
+  push:
+    branches: [direct-transport]
+  workflow_dispatch:
+
+jobs:
+  build-desktop:
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: false
+      experimental-direct-transport: true
+      desktop-test-artifacts: true

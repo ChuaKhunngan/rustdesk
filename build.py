@@ -149,6 +149,11 @@ def make_parser():
              'builds; it bundles libdrmtap.so, dlopen-ed in-process by the root service)'
     )
     parser.add_argument(
+        '--experimental-direct-transport',
+        action='store_true',
+        help='Enable the experimental direct KCP keyboard/mouse stream and video deadlines'
+    )
+    parser.add_argument(
         '--print-features',
         action='store_true',
         help='Print the cargo feature list these flags select, and exit without building. For a '
@@ -324,6 +329,10 @@ def get_features(args):
         features.append('flutter')
     if args.unix_file_copy_paste:
         features.append('unix-file-copy-paste')
+    if args.experimental_direct_transport or (
+        (windows or osx) and os.environ.get('EXPERIMENTAL_DIRECT_TRANSPORT') == 'true'
+    ):
+        features.extend(['direct-input-lane', 'direct-video-deadlines'])
     # The backend is off at runtime until the user turns on allow-drm-capture, so every Linux
     # Flutter package carries it.
     if (args.flutter and not (windows or osx) and not args.no_drm

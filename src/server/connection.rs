@@ -370,6 +370,9 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    kcp_input: Option<crate::kcp_stream::KcpSibling>,
+    input_pending: Option<crate::kcp_input_lane::PendingLane>,
+    input_lane: Option<Stream>,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -576,6 +579,7 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            kcp_input,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -595,6 +599,8 @@ impl Connection<'_> {
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        #[cfg(feature = "direct-video-deadlines")]
+        let mut video_deadline = super::video_deadline::VideoDeadline::default();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
@@ -618,6 +624,9 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            kcp_input,
+            input_pending: None,
+            input_lane: None,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -1108,6 +1117,42 @@ impl Connection<'_> {
                         break;
                     }
                 },
+                result = async {
+                    match conn.input_pending.as_mut() {
+                        Some(pending) => pending.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    conn.input_pending = None;
+                    match result {
+                        Ok(stream) => conn.input_lane = Some(stream),
+                        Err(error) => log::debug!("Direct input attachment failed: {error}"),
+                    }
+                },
+                packet = async {
+                    match conn.input_lane.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let msg = packet.and_then(Result::ok)
+                        .and_then(|bytes| Message::parse_from_bytes(&bytes).ok());
+                    match msg {
+                        Some(msg) if conn.authorized && crate::kcp_input_lane::is_input(&msg) => {
+                            last_recv_time = Instant::now();
+                            if let Some(t) = &conn.session_last_recv_time {
+                                *t.lock().unwrap() = last_recv_time;
+                            }
+                            if !conn.on_message(msg).await {
+                                break;
+                            }
+                        }
+                        _ => {
+                            conn.on_close("Direct input stream closed", false).await;
+                            break;
+                        }
+                    }
+                },
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
@@ -1135,6 +1180,30 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    #[cfg(feature = "direct-video-deadlines")]
+                    if is_kcp && conn.is_remote() && conn.authorized && conn.stream.is_secured() {
+                        use super::video_deadline::Decision;
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            let display = vf.display as usize;
+                            match &vf.union {
+                                Some(video_frame::Union::H264s(batch) | video_frame::Union::H265s(batch)) => {
+                                    let key = batch.frames.first().is_some_and(|frame| frame.key);
+                                    match video_deadline.check(display, key, instant.into_std(), std::time::Instant::now()) {
+                                        Decision::Send => {}
+                                        decision => {
+                                            // The dropped frame will never get a reader ACK.
+                                            video_service::notify_video_frame_fetched(display, id, Some(instant.into()));
+                                            if decision == Decision::Refresh {
+                                                conn.refresh_video_display(Some(display));
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => video_deadline.clear(display),
+                            }
+                        }
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
@@ -2300,6 +2369,15 @@ impl Connection<'_> {
         }
         if !self.enroll_trusted_device(&mut res).await {
             return false;
+        }
+        if self.authorized && self.is_remote() && self.stream.is_secured()
+            && self.lr.direct_input_lane && res.has_peer_info()
+        {
+            if let Some(sibling) = self.kcp_input.take() {
+                let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
+                res.direct_input_key = key.0.to_vec().into();
+                self.input_pending = Some(crate::kcp_input_lane::open(sibling, key, false));
+            }
         }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);

@@ -1552,6 +1552,9 @@ async fn udp_nat_listen(
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
         meta.is_kcp = true;
+        if cfg!(feature = "direct-input-lane") {
+            meta.kcp_input = Some(stream.0.sibling());
+        }
         crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
         Ok(())
     };

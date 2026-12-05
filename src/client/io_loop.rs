@@ -289,6 +289,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
+                let mut input_lane: Option<Stream> = None;
 
                 loop {
                     tokio::select! {
@@ -306,6 +307,28 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
+                                        if cfg!(feature = "direct-input-lane") && direct && is_secured
+                                            && !self.is_connected && conn_type == ConnType::DEFAULT_CONN
+                                        {
+                                            if let Some(kcp) = &kcp {
+                                                if let Ok(Message { union: Some(message::Union::LoginResponse(login)), .. }) =
+                                                    Message::parse_from_bytes(bytes)
+                                                {
+                                                    if login.has_peer_info() {
+                                                        if let Some(key) = hbb_common::sodiumoxide::crypto::secretbox::Key::from_slice(
+                                                            &login.direct_input_key,
+                                                        ) {
+                                                            match crate::kcp_input_lane::open(kcp.sibling(), key, true).await {
+                                                                Ok(stream) => input_lane = Some(stream),
+                                                                Err(error) => {
+                                                                    log::debug!("Direct input attachment failed: {error}");
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
                                             break
                                         }
@@ -324,10 +347,28 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                if let (Data::Message(msg), Some(lane)) = (&d, input_lane.as_mut()) {
+                                    if crate::kcp_input_lane::is_input(msg) {
+                                        if let Err(error) = lane.send(msg).await {
+                                            self.handler.on_establish_connection_error(error.to_string());
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
                             }
+                        }
+                        _ = async {
+                            match input_lane.as_mut() {
+                                Some(lane) => lane.next().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            self.handler.on_establish_connection_error("Direct input stream closed".to_owned());
+                            break;
                         }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]

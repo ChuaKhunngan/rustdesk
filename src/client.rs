@@ -3871,6 +3871,8 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            direct_input_lane: cfg!(feature = "direct-input-lane")
+                && self.conn_type == ConnType::DEFAULT_CONN,
             ..Default::default()
         };
         if self.skips_saved_password() {

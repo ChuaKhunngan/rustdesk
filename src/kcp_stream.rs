@@ -15,9 +15,29 @@ use kcp_sys::{
 use std::{net::SocketAddr, sync::Arc};
 
 pub struct KcpStream {
-    endpoint: KcpEndpoint,
+    endpoint: Arc<KcpEndpoint>,
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
+    local_addr: Option<SocketAddr>,
+}
+
+#[derive(Clone)]
+pub(crate) struct KcpSibling {
+    endpoint: Arc<KcpEndpoint>,
+    local_addr: Option<SocketAddr>,
+}
+
+impl KcpSibling {
+    pub(crate) async fn open(&self, timeout: std::time::Duration, dial: bool) -> ResultType<Stream> {
+        let conn_id = if dial {
+            self.endpoint.connect(timeout, 0, 0, Bytes::new()).await?
+        } else {
+            tokio::time::timeout(timeout, self.endpoint.accept()).await??
+        };
+        let stream = stream::KcpStream::new(&self.endpoint, conn_id)
+            .ok_or_else(|| anyhow::anyhow!("Could not open sibling KCP stream"))?;
+        Ok(KcpStream::create_framed(stream, self.local_addr))
+    }
 }
 
 const KCP_IO_ERR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -48,6 +68,13 @@ impl KcpStream {
     /// endpoint pings an idle peer often enough that silence here means the peer, not quiet.
     pub fn peer_silent_for(&self) -> Option<std::time::Duration> {
         self.endpoint.peer_silent_for(&self.conn_id)
+    }
+
+    pub(crate) fn sibling(&self) -> KcpSibling {
+        KcpSibling {
+            endpoint: self.endpoint.clone(),
+            local_addr: self.local_addr,
+        }
     }
 
     fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
@@ -86,9 +113,10 @@ impl KcpStream {
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
             Ok((
                 Self {
-                    endpoint,
+                    endpoint: Arc::new(endpoint),
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    local_addr: udp_socket.local_addr().ok(),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -118,9 +146,10 @@ impl KcpStream {
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
             Ok((
                 Self {
-                    endpoint,
+                    endpoint: Arc::new(endpoint),
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    local_addr: udp_socket.local_addr().ok(),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))

@@ -77,6 +77,8 @@ pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
+#[cfg(feature = "direct-video-deadlines")]
+mod video_deadline;
 mod video_qos;
 pub mod video_service;
 
@@ -91,6 +93,7 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    pub(crate) kcp_input: Option<crate::kcp_stream::KcpSibling>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

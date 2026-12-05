@@ -9,9 +9,17 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, MutexGuard},
 };
 
 const TEST_DMG_MARKER: &[u8] = b"verified DMG";
+static DMG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_dmg_test() -> MutexGuard<'static, ()> {
+    DMG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn create_test_dmg(test_dir: &Path) -> PathBuf {
     let source_dir = test_dir.join("source");
@@ -59,6 +67,7 @@ fn extract_verified_dmg(verified_dmg: &VerifiedDmg, target_dir: &str) -> ResultT
 
 #[test]
 fn verified_dmg_extracts_from_named_copy() {
+    let _guard = lock_dmg_test();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-extract-test-{}-{}",
         std::process::id(),
@@ -87,6 +96,7 @@ fn verified_dmg_extracts_from_named_copy() {
 
 #[test]
 fn verified_dmg_guard_ejects_on_drop() {
+    let _guard = lock_dmg_test();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-eject-test-{}-{}",
         std::process::id(),
@@ -115,6 +125,7 @@ fn verified_dmg_guard_ejects_on_drop() {
 
 #[test]
 fn verified_dmg_rejects_replaced_path() {
+    let _guard = lock_dmg_test();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-replacement-test-{}-{}",
         std::process::id(),
@@ -139,6 +150,7 @@ fn verified_dmg_rejects_replaced_path() {
 
 #[test]
 fn verified_dmg_rejects_in_place_mutation() {
+    let _guard = lock_dmg_test();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-mutation-test-{}-{}",
         std::process::id(),

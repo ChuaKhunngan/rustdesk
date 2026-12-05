@@ -371,7 +371,9 @@ pub struct Connection<'a> {
     display_idx: usize,
     stream: &'a mut Stream,
     kcp_input: Option<crate::kcp_stream::KcpSibling>,
-    input_pending: Option<crate::kcp_input_lane::PendingLane>,
+    input_pending: Option<
+        hbb_common::tokio::task::JoinHandle<hbb_common::ResultType<Stream>>,
+    >,
     input_lane: Option<Stream>,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -1125,8 +1127,9 @@ impl Connection<'_> {
                 } => {
                     conn.input_pending = None;
                     match result {
-                        Ok(stream) => conn.input_lane = Some(stream),
-                        Err(error) => log::debug!("Direct input attachment failed: {error}"),
+                        Ok(Ok(stream)) => conn.input_lane = Some(stream),
+                        Ok(Err(error)) => log::debug!("Direct input attachment failed: {error}"),
+                        Err(error) => log::debug!("Direct input attachment task failed: {error}"),
                     }
                 },
                 packet = async {
@@ -2376,7 +2379,9 @@ impl Connection<'_> {
             if let Some(sibling) = self.kcp_input.take() {
                 let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
                 res.direct_input_key = key.0.to_vec().into();
-                self.input_pending = Some(crate::kcp_input_lane::open(sibling, key, false));
+                self.input_pending = Some(hbb_common::tokio::spawn(
+                    crate::kcp_input_lane::open(sibling, key, false),
+                ));
             }
         }
         let mut msg_out = Message::new();

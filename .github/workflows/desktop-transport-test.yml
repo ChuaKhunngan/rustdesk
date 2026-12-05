@@ -7,6 +7,9 @@ on:
 
 jobs:
   build-desktop:
+    # GitHub validates permissions for the reusable workflow's release jobs even when skipped.
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false

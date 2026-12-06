@@ -1,0 +1,31 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index dff45eb..419f742 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -323,6 +323,26 @@ impl RendezvousServer {
+     ) -> ResultType<()> {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
++                Some(rendezvous_message::Union::TestNatRequest(_)) => {
++                    const NONCE_FIELD: u32 = 100;
++                    use hbb_common::protobuf::UnknownValueRef;
++                    if let Some(UnknownValueRef::LengthDelimited(nonce)) =
++                        msg_in.special_fields.unknown_fields().get(NONCE_FIELD)
++                    {
++                        if nonce.len() == 16 {
++                            let mut reply = RendezvousMessage::new();
++                            reply.set_test_nat_response(TestNatResponse {
++                                port: addr.port() as _,
++                                ..Default::default()
++                            });
++                            reply.special_fields.mut_unknown_fields()
++                                .add_length_delimited(NONCE_FIELD, nonce.to_vec());
++                            if reply.compute_size() <= bytes.len() as u64 {
++                                socket.send(&reply, addr).await?;
++                            }
++                        }
++                    }
++                }
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                     // B registered
+                     if !rp.id.is_empty() {

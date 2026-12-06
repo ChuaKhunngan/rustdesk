@@ -5485,6 +5485,9 @@ async fn test_udp_uat(
     // observes THIS socket's public mapping. A STUN probe binds a different socket and reports
     // a different NAT mapping, so racing it here could advertise a port the peer can never
     // reach (and, on symmetric NAT, silently poison the whole UDP punch).
+    const NONCE_FIELD: u32 = 100;
+    use hbb_common::protobuf::UnknownValueRef;
+    let nonce: [u8; 16] = rand::random();
     let start = Instant::now();
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_test_nat_request(TestNatRequest {
@@ -5497,7 +5500,11 @@ async fn test_udp_uat(
     let mut packets_sent = 0;
 
     // Send initial burst to improve reliability
-    let data = msg_out.write_to_bytes()?;
+    msg_out.special_fields.mut_unknown_fields()
+        .add_length_delimited(NONCE_FIELD, nonce.to_vec());
+    let mut data = msg_out.write_to_bytes()?;
+    // Unknown field 101 with eight padding bytes leaves room for the observed port.
+    data.extend_from_slice(&[0xaa, 0x06, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
     for _ in 0..2 {
         if let Err(e) = udp_socket.send_to(&data, server_addr).await {
             log::warn!("Failed to send initial UDP NAT test packet: {}", e);
@@ -5534,14 +5541,24 @@ async fn test_udp_uat(
                     last_send_time = Instant::now();
                 }
             }
-            res = udp_socket.recv(&mut buf[..]) => {
+            res = udp_socket.recv_from(&mut buf[..]) => {
                 match res {
-                    Ok(n) => {
+                    Ok((n, from)) => {
+                        if from != server_addr {
+                            continue;
+                        }
                         match RendezvousMessage::parse_from_bytes(&buf[0..n]) {
                             Ok(msg_in) => {
                                 if let Some(rendezvous_message::Union::TestNatResponse(response)) = msg_in.union {
-                                    *udp_port.lock().unwrap() = response.port as u16;
-                                    break;
+                                    let echoed = msg_in.special_fields.unknown_fields().get(NONCE_FIELD);
+                                    if matches!(echoed, Some(UnknownValueRef::LengthDelimited(value)) if value == nonce.as_slice()) {
+                                        if let Ok(port) = u16::try_from(response.port) {
+                                            if port != 0 {
+                                                *udp_port.lock().unwrap() = port;
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {

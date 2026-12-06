@@ -1,0 +1,28 @@
+name: Build experimental hbbs
+on:
+  push:
+    branches: [hbbs-udp-test]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and patch upstream
+        run: |
+          git clone --branch 1.1.16 --depth 1 --recurse-submodules --shallow-submodules https://github.com/rustdesk/rustdesk-server.git server
+          git -C server apply "$GITHUB_WORKSPACE/.github/hbbs-udp-nat.patch"
+      - name: Build hbbs
+        run: |
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cd server
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin hbbs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hbbs-linux-x64-udp-nat
+          path: server/target/x86_64-unknown-linux-musl/release/hbbs
+          if-no-files-found: error

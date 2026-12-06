@@ -1,6 +1,6 @@
 name: P2P desktop client
 
-# Windows and macOS builds of this branch for manual testing.
+# Windows x86_64, macOS aarch64, and a Linux x86_64 deb of this branch.
 # Artifacts only. upload-artifact is false, so flutter-build's release steps
 # (softprops/action-gh-release, gh release, update metadata) stay skipped.
 
@@ -9,6 +9,10 @@ on:
   push:
     branches:
       - direct-transport-p2p
+
+concurrency:
+  group: p2p-desktop-client-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -25,3 +29,4 @@ jobs:
       publish-update-metadata: false
       experimental-direct-transport: true
       desktop-test-artifacts: true
+      p2p-client: true

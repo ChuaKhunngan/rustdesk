@@ -71,6 +71,10 @@ jobs:
           set -euo pipefail
           cargo add 'openssl@=0.10.68' --features vendored
           cargo add 'libsqlite3-sys@=0.24.2' --features bundled
+          # hbbs's build script compiles hbb_common for the host. That copy of
+          # openssl-sys does not inherit the normal dependency's vendored feature,
+          # and the cross image has no libssl. Vendor it for the build script too.
+          cargo add --build 'openssl@=0.10.68' --features vendored
 
       - name: Build hbbs
         working-directory: rustdesk-server
@@ -87,13 +91,13 @@ jobs:
           info="$(file "$bin")"
           echo "$info"
           echo "$info" | grep -Eq 'statically linked|static-pie linked'
-          if ldd "$bin" >/tmp/ldd.txt 2>/tmp/ldd.err; then
-            echo "ldd listed dynamic libraries:"
-            cat /tmp/ldd.txt
+          ldd_out="$(ldd "$bin" 2>&1 || true)"
+          echo "$ldd_out"
+          echo "$ldd_out" | grep -Eq 'not a dynamic executable|statically linked'
+          if echo "$ldd_out" | grep -Eq '=>'; then
+            echo "binary links shared libraries"
             exit 1
           fi
-          cat /tmp/ldd.err
-          grep -q 'not a dynamic executable' /tmp/ldd.err
           "$bin" --help > /tmp/hbbs-help.txt
           grep -q hbbs /tmp/hbbs-help.txt
           cp "$bin" "$RUNNER_TEMP/hbbs"

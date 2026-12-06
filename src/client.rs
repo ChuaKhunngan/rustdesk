@@ -1070,11 +1070,12 @@ impl Client {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
-                            relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             peer_upnp_port = crate::direct_p2p::unpack_port_hint(ph.upnp_port).port;
-                            relay_server =
-                                crate::rendezvous_ports::align_relay(&relay_server, &rendezvous_server);
+                            relay_server = crate::rendezvous_ports::effective_relay(
+                                &ph.relay_server,
+                                &rendezvous_server,
+                            );
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             // Leave the NAT-test socket unconnected. Connecting it would pin
@@ -1174,7 +1175,7 @@ impl Client {
                         // Keep relay_server for a WebRTC secure-failure fallback: request_relay
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
-                        let relay_server_rr = crate::rendezvous_ports::align_relay(
+                        let relay_server_rr = crate::rendezvous_ports::effective_relay(
                             &rr.relay_server,
                             &rendezvous_server,
                         );

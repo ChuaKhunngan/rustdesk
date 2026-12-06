@@ -4,19 +4,15 @@
 //! port is left alone. The winner is remembered for the current gateway and
 //! dropped when that registration fails, so the next attempt probes again.
 
-use std::{
-    net::IpAddr,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{sync::Mutex, time::Duration};
 
 use hbb_common::{
     config::{Config, RENDEZVOUS_PORT},
-    log, tokio,
-    protobuf::Message as _,
+    futures_util::{future::join_all, StreamExt},
+    log, protobuf::Message as _,
     rendezvous_proto::*,
-    socket_client::check_port,
-    tokio::{net::UdpSocket, time::timeout},
+    socket_client::{check_port, connect_tcp_local, increase_port},
+    tokio::{self, net::UdpSocket, time::timeout},
 };
 
 pub const CANDIDATES: &[u16] = &[21116, 31116];
@@ -55,6 +51,7 @@ pub async fn resolve_one(host: String) -> String {
         return check_port(host, RENDEZVOUS_PORT);
     }
     let key = network_key();
+    log::info!("p2p: probing rendezvous ports for {host} (cache key {key})");
     if let Some(port) = cached(&key, &host) {
         log::info!("p2p: rendezvous port {port} selected");
         return format!("{host}:{port}");
@@ -72,6 +69,22 @@ pub async fn resolve_one(host: String) -> String {
     check_port(host, RENDEZVOUS_PORT)
 }
 
+/// Empty relay follows the rendezvous group (`port + 1`). A relay hbbs returned
+/// on the same host is moved onto that same group.
+pub fn effective_relay(offered: &str, rendezvous: &str) -> String {
+    let offered = offered.trim();
+    if offered.is_empty() {
+        let derived = increase_port(rendezvous, 1);
+        log::info!("p2p: relay {derived} from rendezvous {rendezvous}");
+        return derived;
+    }
+    let aligned = align_relay(offered, rendezvous);
+    if aligned != offered {
+        log::info!("p2p: relay {offered} -> {aligned}");
+    }
+    aligned
+}
+
 pub fn align_relay(relay: &str, rendezvous: &str) -> String {
     let Some((relay_host, _)) = split_host_port(relay) else {
         return relay.to_owned();
@@ -87,21 +100,23 @@ pub fn align_relay(relay: &str, rendezvous: &str) -> String {
 
 fn cached(key: &str, host: &str) -> Option<u16> {
     let cache = CACHE.lock().unwrap();
-    cache.as_ref().and_then(|cache| {
-        (cache.key == key && cache.host == host).then_some(cache.port)
-    })
+    let cache = cache.as_ref()?;
+    if cache.host != host {
+        return None;
+    }
+    // A Mac with no gateway stores "global". A later lookup that does find a
+    // gateway, or the reverse, still reuses that answer for the same host.
+    if cache.key == key || cache.key == "global" || key == "global" {
+        Some(cache.port)
+    } else {
+        None
+    }
 }
 
 fn network_key() -> String {
-    #[cfg(not(target_os = "ios"))]
-    if let Ok(gateway) = default_net::get_default_gateway() {
-        if let IpAddr::V4(ip) = gateway.ip_addr {
-            if !ip.is_unspecified() && !ip.is_loopback() {
-                return ip.to_string();
-            }
-        }
-    }
-    "none".to_owned()
+    crate::direct_p2p::gateway_v4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "global".to_owned())
 }
 
 fn port_candidates() -> Vec<u16> {
@@ -121,27 +136,47 @@ fn port_candidates() -> Vec<u16> {
     }
 }
 
+fn choose_port(results: &[(u16, bool, bool)]) -> Option<u16> {
+    if let Some((port, _, _)) = results.iter().copied().find(|(_, udp, _)| *udp) {
+        return Some(port);
+    }
+    results
+        .iter()
+        .copied()
+        .find(|(_, _, tcp)| *tcp)
+        .map(|(port, _, _)| port)
+}
+
 async fn probe_first(host: &str) -> Option<u16> {
-    let (tx, mut rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    let mut jobs = Vec::new();
     for port in port_candidates() {
         let addr = format!("{host}:{port}");
-        let tx = tx.clone();
-        hbb_common::tokio::spawn(async move {
-            let udp = probe_udp(addr.clone());
-            let tcp = probe_tcp(addr);
-            if tokio::select! {
-                ok = udp => ok,
-                ok = tcp => ok,
-            } {
-                tx.send(port).ok();
-            }
+        jobs.push(async move {
+            let (udp_ok, tcp_ok) = tokio::join!(probe_udp(addr.clone()), probe_tcp(addr));
+            (port, udp_ok, tcp_ok)
         });
     }
-    drop(tx);
-    timeout(PROBE_TIMEOUT + Duration::from_millis(300), rx.recv())
-        .await
-        .ok()
-        .flatten()
+    let results = join_all(jobs).await;
+    let port = choose_port(&results)?;
+    let via_udp = results.iter().any(|(p, udp, _)| *p == port && *udp);
+    log::info!(
+        "p2p: rendezvous port {port} answered {}",
+        if via_udp { "UDP" } else { "TCP" }
+    );
+    Some(port)
+}
+
+fn rendezvous_reply(buf: &[u8]) -> bool {
+    let Ok(msg) = RendezvousMessage::parse_from_bytes(buf) else {
+        return false;
+    };
+    matches!(
+        msg.union,
+        Some(
+            rendezvous_message::Union::TestNatResponse(_)
+                | rendezvous_message::Union::RegisterPeerResponse(_)
+        )
+    )
 }
 
 async fn probe_udp(addr: String) -> bool {
@@ -157,18 +192,36 @@ async fn probe_udp(addr: String) -> bool {
         return false;
     }
     let mut buf = [0u8; 1500];
-    timeout(PROBE_TIMEOUT, socket.recv(&mut buf)).await.is_ok()
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    while let Some(rest) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let Ok(Ok(n)) = timeout(rest, socket.recv(&mut buf)).await else {
+            return false;
+        };
+        if rendezvous_reply(&buf[..n]) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn probe_tcp(addr: String) -> bool {
-    timeout(
+    let Ok(Ok(mut stream)) = timeout(
         PROBE_TIMEOUT,
-        hbb_common::tokio::net::TcpStream::connect(addr),
+        connect_tcp_local(addr.as_str(), None, PROBE_TIMEOUT.as_millis() as u64),
     )
     .await
-    .ok()
-    .and_then(|result| result.ok())
-    .is_some()
+    else {
+        return false;
+    };
+    let mut msg = RendezvousMessage::new();
+    msg.set_test_nat_request(TestNatRequest::default());
+    if timeout(PROBE_TIMEOUT, stream.send(&msg)).await.is_err() {
+        return false;
+    }
+    let Ok(Some(Ok(bytes))) = timeout(PROBE_TIMEOUT, stream.next()).await else {
+        return false;
+    };
+    rendezvous_reply(&bytes)
 }
 
 fn split_host_port(addr: &str) -> Option<(String, Option<u16>)> {
@@ -206,6 +259,27 @@ mod tests {
         assert!(!has_explicit_port("82.108.73.185"));
         assert!(!has_explicit_port("2001:db8::1"));
         assert!(has_explicit_port("[2001:db8::1]:21116"));
+    }
+
+    #[test]
+    fn udp_answer_beats_a_tcp_handshake_on_the_blocked_port() {
+        let results = [(21116, false, true), (31116, true, true)];
+        assert_eq!(choose_port(&results), Some(31116));
+        assert_eq!(choose_port(&[(21116, true, false)]), Some(21116));
+        assert_eq!(choose_port(&[(21116, false, true)]), Some(21116));
+        assert_eq!(choose_port(&[(21116, false, false)]), None);
+    }
+
+    #[test]
+    fn empty_relay_uses_the_rendezvous_group() {
+        assert_eq!(
+            effective_relay("", "82.108.73.185:31116"),
+            "82.108.73.185:31117"
+        );
+        assert_eq!(
+            effective_relay("82.108.73.185:21117", "82.108.73.185:31116"),
+            "82.108.73.185:31117"
+        );
     }
 
     #[test]

@@ -457,6 +457,17 @@ fn outbound_lan_ip() -> Option<IpAddr> {
     is_lan_ip(ip).then_some(ip)
 }
 
+pub(crate) fn gateway_v4() -> Option<Ipv4Addr> {
+    if let Ok(gw) = default_net::get_default_gateway() {
+        if let IpAddr::V4(ip) = gw.ip_addr {
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_broadcast() {
+                return Some(ip);
+            }
+        }
+    }
+    routing_table_gateway(&routing_table_text())
+}
+
 fn gateway_fallback() -> Option<Ipv4Addr> {
     routing_table_gateway(&routing_table_text())
 }

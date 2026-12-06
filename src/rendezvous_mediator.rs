@@ -1475,10 +1475,7 @@ impl RendezvousMediator {
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
         }
-        if relay_server.is_empty() {
-            relay_server = crate::increase_port(&self.host, 1);
-        }
-        crate::rendezvous_ports::align_relay(&relay_server, &self.host)
+        crate::rendezvous_ports::effective_relay(&relay_server, &self.host)
     }
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {

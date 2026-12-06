@@ -540,6 +540,7 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        crate::direct_p2p::warm_gateway();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -553,6 +554,7 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            true,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -581,6 +583,7 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            false,
         )
         .boxed();
         if has_webrtc_offerer {
@@ -807,6 +810,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        allow_relay: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -848,6 +852,7 @@ impl Client {
         let mut relay_server = "".to_owned();
         let mut peer_addr = Config::get_any_listen_addr(true);
         let mut peer_nat_type = NatType::UNKNOWN_NAT;
+        let mut peer_upnp_port: u16 = 0;
         let my_nat_type = crate::get_nat_type(100).await;
         let mut is_local = false;
         let mut feedback = 0;
@@ -924,6 +929,24 @@ impl Client {
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        let mut udp_port_field = udp_nat_port as i32;
+        let mut our_upnp_port = 0i32;
+        let mut local_symmetric = false;
+        if let Some(sock) = udp.0.as_ref() {
+            if udp_nat_port > 0 || !interface.is_force_relay() {
+                let adv = crate::direct_p2p::advertise_udp(
+                    sock,
+                    udp_nat_port,
+                    std::time::Duration::from_millis(400),
+                )
+                .await;
+                if adv.packed_udp_port > 0 {
+                    udp_port_field = adv.packed_udp_port;
+                }
+                our_upnp_port = adv.upnp_port;
+                local_symmetric = adv.local_symmetric;
+            }
+        }
         let webrtc_sdp_offer = webrtc_offerer
             .as_ref()
             .and_then(|g| g.stream())
@@ -959,8 +982,9 @@ impl Client {
             licence_key: key.to_owned(),
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
-            udp_port: udp_nat_port as _,
+            udp_port: udp_port_field,
             force_relay: interface.is_force_relay(),
+            upnp_port: our_upnp_port,
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
@@ -1027,12 +1051,14 @@ impl Client {
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
+                            peer_upnp_port = crate::direct_p2p::unpack_port_hint(ph.upnp_port).port;
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
+                            // Leave the NAT-test socket unconnected. Connecting it would pin
+                            // send/recv to one peer port and drop the symmetric-NAT spray.
                             let s = udp.0.take();
-                            if udp_nat_port > 0 && ph.is_udp && s.is_some() {
+                            if udp_nat_port > 0 && ph.is_udp {
                                 if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
                                     udp.0 = Some(s);
                                 }
                             }
@@ -1388,11 +1414,97 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                allow_relay,
+                peer_upnp_port,
+                local_symmetric,
             )
             .await?,
             (feedback, rendezvous_server),
             true,
         ))
+    }
+
+    /// Direct punches against one relay attempt.
+    ///
+    /// The relay future is not polled until `relay_delay` has passed, or until the
+    /// direct attempt has already failed. Dropping it during the delay sends no
+    /// `RequestRelay`, so a fast direct win does not leave the controlled side
+    /// waiting on a public key that will never arrive.
+    async fn race_direct_with_delayed_relay<'a, T: 'a>(
+        mut direct: BoxFuture<'a, ResultType<T>>,
+        relay_delay: Duration,
+        relay: BoxFuture<'a, ResultType<T>>,
+        is_direct: impl Fn(&T) -> bool,
+    ) -> ResultType<T> {
+        let mut relay = Some(relay);
+        let delay = tokio::time::sleep(relay_delay);
+        tokio::pin!(delay);
+        let mut wait_delay = true;
+        let mut direct_open = true;
+        let mut held: Option<T> = None;
+        let mut direct_err: Option<hbb_common::anyhow::Error> = None;
+        let mut relay_done = false;
+        loop {
+            tokio::select! {
+                res = &mut direct, if direct_open => {
+                    direct_open = false;
+                    match res {
+                        Ok(v) if is_direct(&v) => {
+                            if !wait_delay {
+                                log::info!("p2p: direct path won; abandoning in-flight relay");
+                            }
+                            return Ok(v);
+                        }
+                        Ok(v) => return Ok(v),
+                        Err(e) => {
+                            log::info!("p2p: direct attempts failed: {e}");
+                            direct_err = Some(e);
+                            wait_delay = false;
+                        }
+                    }
+                }
+                _ = &mut delay, if wait_delay => {
+                    wait_delay = false;
+                    log::info!("p2p: starting relay while direct attempts are still running");
+                }
+                res = async {
+                    match relay.as_mut() {
+                        Some(fut) => fut.await,
+                        None => std::future::pending().await,
+                    }
+                }, if !wait_delay && relay.is_some() && !relay_done => {
+                    relay = None;
+                    relay_done = true;
+                    match res {
+                        Ok(v) => {
+                            if direct_open {
+                                held = Some(v);
+                            } else {
+                                log::info!("p2p: path won: relay");
+                                return Ok(v);
+                            }
+                        }
+                        Err(e) => {
+                            if !direct_open {
+                                log::info!("p2p: relay failed: {e}");
+                                return Err(direct_err.take().unwrap_or(e));
+                            }
+                            log::info!("p2p: relay failed while direct is still running: {e}");
+                            direct_err.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            if !direct_open && relay_done {
+                if let Some(v) = held.take() {
+                    log::info!("p2p: path won: relay");
+                    return Ok(v);
+                }
+                if let Some(e) = direct_err.take() {
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// Connect to the peer.
@@ -1417,6 +1529,9 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        allow_relay: bool,
+        peer_upnp_port: u16,
+        local_symmetric: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1460,6 +1575,18 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        // UDP punch itself gives up at 3s. select_ok used to wait out a TCP attempt
+        // sized from punch_time * 6 (~20s) before that failure could fall through to
+        // relay. A symmetric NAT used to be given only 1s, which is shorter than the
+        // spray. Keep the direct attempt inside 3–4s whenever a UDP socket is in play.
+        if !is_local {
+            let floor = if udp_socket_nat.is_some() || udp_socket_v6.is_some() {
+                3_000
+            } else {
+                MIN
+            };
+            connect_timeout = connect_timeout.clamp(floor, 4_000);
+        }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1468,33 +1595,101 @@ impl Client {
         let mut direct_futures = Vec::new();
         if allow_tcp_punch {
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+            let tcp_label = if peer_upnp_port > 0 && peer.port() == peer_upnp_port {
+                "UPnP"
+            } else {
+                "TCP"
+            };
             direct_futures.push(
                 async move {
                     let conn = fut.await?;
-                    Ok((conn, None, "TCP", true))
+                    log::info!("p2p: won {tcp_label} to {peer}");
+                    Ok((conn, None, tcp_label, true))
                 }
                 .boxed(),
             );
+            if peer_upnp_port > 0 && peer_upnp_port != peer.port() {
+                let mut upnp_addr = peer;
+                upnp_addr.set_port(peer_upnp_port);
+                let fut = connect_tcp_local(upnp_addr, None, connect_timeout);
+                direct_futures.push(
+                    async move {
+                        let conn = fut.await?;
+                        log::info!("p2p: won UPnP TCP {upnp_addr}");
+                        Ok((conn, None, "UPnP", true))
+                    }
+                    .boxed(),
+                );
+            }
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            // Plain hint: the controlled peer did not send its own allocation step.
+            // Unknown sprays a short window past the observed port; a locally
+            // symmetric NAT must not spray, or each extra destination mints a new
+            // mapping and walks off the port the peer was told to hit.
+            let plan = crate::direct_p2p::PunchPlan::v4(
+                peer,
+                peer_upnp_port,
+                crate::direct_p2p::PortHint::plain(peer.port()),
+                !local_symmetric,
+            );
+            log::info!(
+                "p2p: UDP punch to {peer} upnp={peer_upnp_port} exact={} predicted={} local_symmetric={local_symmetric}",
+                plan.exact.len(),
+                plan.predicted.len()
+            );
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
-                    Ok((conn, kcp, typ, true))
+                    let win = crate::direct_p2p::punch_candidates(
+                        udp_socket_nat.clone(),
+                        &plan,
+                        false,
+                    )
+                    .await?;
+                    log::info!(
+                        "p2p: won {} from {} ({} probes)",
+                        win.path,
+                        win.peer,
+                        win.probes_sent
+                    );
+                    udp_socket_nat.connect(win.peer).await?;
+                    let (conn, kcp, _) = kcp_connect_only(udp_socket_nat, connect_timeout).await?;
+                    Ok((conn, kcp, win.path, true))
                 }
                 .boxed(),
             );
         }
         if let Some(udp_socket_v6) = udp_socket_v6 {
+            let v6_peer = udp_socket_v6.peer_addr().ok();
+            let v6_for_tcp = v6_peer;
             direct_futures.push(
                 async move {
+                    log::info!(
+                        "p2p: trying IPv6 UDP{}",
+                        v6_peer
+                            .map(|a| format!(" to {a}"))
+                            .unwrap_or_default()
+                    );
                     let (conn, kcp, typ) =
                         udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
+                    log::info!("p2p: won IPv6 UDP");
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
             );
+            if let Some(v6_peer) = v6_for_tcp {
+                if allow_tcp_punch {
+                    let fut = connect_tcp_local(v6_peer, None, connect_timeout);
+                    direct_futures.push(
+                        async move {
+                            let conn = fut.await?;
+                            log::info!("p2p: won IPv6 TCP {v6_peer}");
+                            Ok((conn, None, "IPv6", true))
+                        }
+                        .boxed(),
+                    );
+                }
+            }
         }
         // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race
         // still closes the pc (select_ok drops the future's clone without closing).
@@ -1521,19 +1716,49 @@ impl Client {
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
-        let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
-            (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
+        let direct_fut = async move {
+            match (webrtc_fut, direct_futures.is_empty()) {
+                (Some(webrtc_fut), false) => {
+                    race_transports_prefer_webrtc(
+                        webrtc_fut,
+                        direct_futures,
+                        Client::relay_fallback_delay_ms(),
+                        |r| r.3,
+                    )
+                    .await
+                }
+                (Some(webrtc_fut), true) => webrtc_fut.await,
+                (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+                (None, true) => Err(anyhow!("No direct transport available")),
+            }
+        };
+        let race_relay = allow_relay && !interface.is_force_relay() && !relay_server.is_empty();
+        let direct_result = if race_relay {
+            let switch_code = interface.get_switch_code();
+            let secure = !signed_id_pk.is_empty();
+            let relay_fut = async move {
+                Self::request_relay(
+                    peer_id,
+                    relay_server.to_owned(),
+                    rendezvous_server,
+                    secure,
+                    key,
+                    token,
+                    conn_type,
+                    &switch_code,
                 )
                 .await
-            }
-            (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
-            (None, true) => Err(anyhow!("No direct transport available")),
+                .map(|conn| (conn, None, "Relay", false))
+            };
+            Self::race_direct_with_delayed_relay(
+                direct_fut.boxed(),
+                Duration::from_millis(1500),
+                relay_fut.boxed(),
+                |r| r.3,
+            )
+            .await
+        } else {
+            direct_fut.await
         };
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
@@ -1549,7 +1774,10 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
-        if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+        // The TCP-only fallback attempt passes allow_relay false so it cannot open a second
+        // relay; the preferred attempt's race above is the one relay.
+        if !race_relay && allow_relay && ((interface.is_force_relay() && typ != "WebRTC") || conn.is_err())
+        {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
@@ -1570,9 +1798,16 @@ impl Client {
                 }
                 typ = "Relay";
                 direct = false;
-            } else {
+            } else if conn.is_err() {
                 bail!("Failed to make direct connection to remote desktop");
             }
+        }
+        if conn.is_err() {
+            interface.update_direct(Some(false));
+            bail!(
+                "p2p: direct failed ({}); relay was not established",
+                conn.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
+            );
         }
         let mut conn = conn?;
         log::info!(
@@ -5586,13 +5821,22 @@ async fn udp_nat_connect(
             log::debug!("{err}");
             anyhow!(err)
         })?;
+    kcp_connect_only(socket, ms_timeout)
+        .await
+        .map(|(conn, kcp, _)| (conn, kcp, typ))
+}
+
+async fn kcp_connect_only(
+    socket: Arc<UdpSocket>,
+    ms_timeout: u64,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
         .await
         .map_err(|err| {
             log::debug!("Failed to connect KCP stream: {}", err);
             anyhow!(err)
         })?;
-    Ok((res.1, Some(res.0), typ))
+    Ok((res.1, Some(res.0), "UDP"))
 }
 
 #[cfg(test)]

@@ -1363,10 +1363,10 @@ pub fn get_webrtc_enabled() -> bool {
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
+    // IPv6 punch stays on for a self-hosted hbbs. Carrier networks (the case this
+    // transport is aimed at) usually have a global v6 address, and the old default
+    // turned that path off whenever the rendezvous host was not rustdesk.com.
+    if key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_WEBRTC {
         if v.is_empty() {
             if !is_public(&Config::get_rendezvous_server()) {
                 return "N".to_owned();
@@ -2813,11 +2813,9 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
         let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
-        if cached
-            .1
-            .map(|x| x.elapsed().as_secs() < 60)
-            .unwrap_or(false)
-        {
+        let age = cached.1.map(|x| x.elapsed().as_secs());
+        let retry_secs = if cached.0.is_some() { 60 } else { 5 };
+        if age.map(|secs| secs < retry_secs).unwrap_or(false) {
             return None;
         }
         cached.1 = Some(Instant::now());
@@ -2903,18 +2901,18 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 // probe. The punch it replaces sent a zero-length datagram and called the hole open on whatever
 // arrived next - which the rendezvous NAT test's own leftover replies satisfied instantly, so the
 // retry loop below never actually ran and its success meant nothing.
-const PUNCH_PROBE: [u8; 4] = *b"RDP?";
-const PUNCH_ACK: [u8; 4] = *b"RDP!";
-const PUNCH_PACKET_LEN: usize = 12;
+pub(crate) const PUNCH_PROBE: [u8; 4] = *b"RDP?";
+pub(crate) const PUNCH_ACK: [u8; 4] = *b"RDP!";
+pub(crate) const PUNCH_PACKET_LEN: usize = 12;
 
-fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
+pub(crate) fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     let mut packet = [0u8; PUNCH_PACKET_LEN];
     packet[..4].copy_from_slice(tag);
     packet[4..].copy_from_slice(&tid.to_le_bytes());
     packet
 }
 
-fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
+pub(crate) fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     if packet.len() != PUNCH_PACKET_LEN || packet[..4] != tag[..] {
         return None;
     }

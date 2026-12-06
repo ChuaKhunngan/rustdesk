@@ -694,6 +694,7 @@ impl RendezvousMediator {
 
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
         log::info!("start rendezvous mediator of {}", host);
+        crate::direct_p2p::warm_gateway();
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
             || Config::is_proxy()
@@ -1141,12 +1142,15 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
-            || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
-        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+        // A symmetric *TCP* classification used to skip UDP entirely and relay at once.
+        // The allocation that matters is the UDP one, and a cone peer can still reach a
+        // symmetric peer by spraying the predicted ports. Relay stays the fallback the
+        // controller starts if that misses. force_relay (policy or proxy) still relays.
+        let udp_hint = crate::direct_p2p::unpack_port_hint(ph.udp_port);
+        let peer_upnp = crate::direct_p2p::unpack_port_hint(ph.upnp_port).port;
+        let relay_v4 = relay || (config::is_disable_tcp_listen() && udp_hint.port == 0);
+        let punch_udp = !relay && udp_hint.port > 0;
+        let punch_tcp = !relay_v4 && udp_hint.port == 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
@@ -1163,11 +1167,11 @@ impl RendezvousMediator {
         let relay_server = self.get_relay_server(ph.relay_server);
         remember_reported_relay(&relay_server, Instant::now());
         // for ensure, websocket go relay directly
-        // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
-        // built above rides along on the relay request, and ICE probes the candidate pairs rather
-        // than trusting this classification, so a direct WebRTC pair can still form on a
-        // connection this branch has already called relay-only. Do not gate the answerer on
-        // nat_type to make the two agree.
+        // force_relay (policy or a proxy) still relays the legacy transports and deliberately
+        // not WebRTC: the answer built above rides along on the relay request, and ICE probes
+        // the candidate pairs rather than trusting this classification. Do not gate the
+        // answerer on nat_type to make the two agree. A symmetric NAT no longer takes this
+        // branch; it punches, and the controller relays only if that misses.
         if relay_v4 {
             let uuid = Uuid::new_v4().to_string();
             return self
@@ -1196,10 +1200,18 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if ph.udp_port > 0 {
-            peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
-                .await?;
+        if udp_hint.port > 0 {
+            peer_addr.set_port(udp_hint.port);
+            self.punch_udp_hole(
+                peer_addr,
+                server,
+                msg_punch,
+                meta,
+                slot_udp,
+                udp_hint,
+                peer_upnp,
+            )
+            .await?;
             return Ok(());
         }
         if !ph.webrtc_sdp_offer.is_empty() {
@@ -1253,13 +1265,42 @@ impl RendezvousMediator {
         &self,
         peer_addr: SocketAddr,
         server: ServerPtr,
-        msg_punch: PunchHoleSent,
+        mut msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
+        peer_hint: crate::direct_p2p::PortHint,
+        peer_upnp: u16,
     ) -> ResultType<()> {
+        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let won = Arc::new(AtomicBool::new(false));
+        if let Ok(local) = socket.local_addr() {
+            if let Some(mapped) =
+                crate::direct_p2p::map_local(local, Duration::from_millis(1200)).await
+            {
+                log::info!(
+                    "p2p: {} mapped local udp {} -> public {:?}:{} (tcp {})",
+                    mapped.method,
+                    local,
+                    mapped.external_ip,
+                    mapped.external_port,
+                    mapped.tcp_mapped
+                );
+                msg_punch.upnp_port = mapped.external_port as i32;
+                if mapped.tcp_mapped {
+                    spawn_mapped_tcp_listener(
+                        local,
+                        server.clone(),
+                        peer_addr,
+                        meta.clone(),
+                        won.clone(),
+                    );
+                }
+            } else {
+                log::info!("p2p: no UPnP/NAT-PMP/PCP mapping for {local}");
+            }
+        }
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         // The reply is out, and with it the answer and the v6 address: declined is the listen
@@ -1283,15 +1324,51 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(
-            socket_cloned.clone(),
+        // The home-router side sprays. A symmetric peer (the phone hotspot) sends
+        // to one port of ours; we have to cover the port their NAT actually used.
+        let plan = crate::direct_p2p::PunchPlan::v4(peer_addr, peer_upnp, peer_hint, true);
+        log::info!(
+            "p2p: spraying UDP toward {} exact={} predicted={} peer_class={:?}",
             peer_addr,
-            peer_addr,
-            server,
-            meta,
-            slot,
+            plan.exact.len(),
+            plan.predicted.len(),
+            peer_hint.class
+        );
+        let punch = crate::direct_p2p::punch_candidates(socket_cloned.clone(), &plan, true).await;
+        let win = match punch {
+            Ok(win) => win,
+            Err(err) => {
+                log::info!("{err}");
+                return Err(err);
+            }
+        };
+        if won.swap(true, Ordering::AcqRel) {
+            log::info!(
+                "p2p: UDP punch from {} reached us but another path already won",
+                win.peer
+            );
+            return Ok(());
+        }
+        log::info!(
+            "p2p: won {} from {} ({} probes)",
+            win.path,
+            win.peer,
+            win.probes_sent
+        );
+        socket_cloned.connect(win.peer).await?;
+        let stream = crate::kcp_stream::KcpStream::accept(
+            socket_cloned,
+            Duration::from_millis(CONNECT_TIMEOUT as _),
+            win.init,
         )
         .await?;
+        drop(slot);
+        let mut meta = meta;
+        meta.is_kcp = true;
+        if cfg!(feature = "direct-input-lane") {
+            meta.kcp_input = Some(stream.0.sibling());
+        }
+        crate::server::create_tcp_connection(server, stream.1, peer_addr, true, meta).await?;
         Ok(())
     }
 
@@ -1510,7 +1587,16 @@ async fn start_ipv6(
     };
     crate::test_ipv6().await;
     if let Some((socket, local_addr_v6)) = crate::get_ipv6_socket().await {
+        let won = Arc::new(AtomicBool::new(false));
+        log::info!(
+            "p2p: IPv6 punch to {peer_addr_v6} from {}",
+            socket.local_addr().map(|a| a.to_string()).unwrap_or_default()
+        );
+        if let Ok(local) = socket.local_addr() {
+            spawn_ipv6_tcp(local, peer_addr_v6, peer_addr_v4, server.clone(), meta.clone(), won.clone());
+        }
         let server = server.clone();
+        let won_udp = won.clone();
         tokio::spawn(async move {
             allow_err!(
                 udp_nat_listen(
@@ -1519,14 +1605,130 @@ async fn start_ipv6(
                     peer_addr_v4,
                     server,
                     meta,
-                    slot
+                    slot,
+                    Some(won_udp),
                 )
                 .await
             );
         });
         return local_addr_v6;
     }
+    log::info!("p2p: no global IPv6 address; skipping IPv6 punch");
     Default::default()
+}
+
+fn spawn_ipv6_tcp(
+    local: SocketAddr,
+    peer: SocketAddr,
+    peer_v4: SocketAddr,
+    server: ServerPtr,
+    meta: ConnectionMeta,
+    won: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        // Listen on the address we advertised. The peer also connects here. An
+        // outbound connect uses a fresh local port so it does not fight the listener
+        // for `local`; that covers a peer whose firewall accepts our SYN.
+        let listener = match tokio::net::TcpListener::bind(local).await {
+            Ok(listener) => {
+                log::info!("p2p: IPv6 TCP listening on {local}");
+                Some(listener)
+            }
+            Err(err) => {
+                log::info!("p2p: IPv6 TCP listen on {local} failed: {err}");
+                None
+            }
+        };
+        let accept = async {
+            let Some(listener) = listener else {
+                std::future::pending().await
+            };
+            match tokio::time::timeout(
+                Duration::from_millis(CONNECT_TIMEOUT as _),
+                listener.accept(),
+            )
+            .await
+            {
+                Ok(Ok((stream, from))) => {
+                    log::info!("p2p: IPv6 TCP accept from {from}");
+                    stream.set_nodelay(true).ok();
+                    let local_addr = stream.local_addr().unwrap_or(local);
+                    Some(hbb_common::Stream::from(stream, local_addr))
+                }
+                _ => None,
+            }
+        };
+        let connect = async {
+            match hbb_common::socket_client::connect_tcp_local(peer, None, CONNECT_TIMEOUT).await
+            {
+                Ok(stream) => {
+                    log::info!("p2p: IPv6 TCP connected to {peer}");
+                    Some(stream)
+                }
+                Err(err) => {
+                    log::info!("p2p: IPv6 TCP connect to {peer} failed: {err}");
+                    None
+                }
+            }
+        };
+        let stream = tokio::select! {
+            Some(stream) = accept => stream,
+            Some(stream) = connect => stream,
+            else => return,
+        };
+        if won.swap(true, Ordering::AcqRel) {
+            log::info!("p2p: IPv6 TCP connected but another path already won");
+            return;
+        }
+        log::info!("p2p: won IPv6 TCP with {peer}");
+        allow_err!(
+            crate::server::create_tcp_connection(server, stream, peer_v4, true, meta).await
+        );
+    });
+}
+
+fn spawn_mapped_tcp_listener(
+    local: SocketAddr,
+    server: ServerPtr,
+    peer_v4: SocketAddr,
+    meta: ConnectionMeta,
+    won: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(local).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                log::info!("p2p: TCP map listen on {local} failed: {err}");
+                return;
+            }
+        };
+        log::info!("p2p: mapped TCP listening on {local}");
+        let accepted = tokio::time::timeout(
+            Duration::from_millis(CONNECT_TIMEOUT as _),
+            listener.accept(),
+        )
+        .await;
+        let Ok(Ok((stream, from))) = accepted else {
+            return;
+        };
+        if won.swap(true, Ordering::AcqRel) {
+            log::info!("p2p: mapped TCP from {from} lost the race to UDP");
+            return;
+        }
+        stream.set_nodelay(true).ok();
+        log::info!("p2p: won UPnP TCP from {from}");
+        let local_addr = stream.local_addr().unwrap_or(local);
+        allow_err!(
+            crate::server::create_tcp_connection(
+                server,
+                hbb_common::Stream::from(stream, local_addr),
+                peer_v4,
+                true,
+                meta,
+            )
+            .await
+        );
+    });
 }
 
 async fn udp_nat_listen(
@@ -1536,6 +1738,7 @@ async fn udp_nat_listen(
     server: ServerPtr,
     mut meta: ConnectionMeta,
     slot: PunchSlot,
+    won: Option<Arc<AtomicBool>>,
 ) -> ResultType<()> {
     let tm = Instant::now();
     let socket_cloned = socket.clone();
@@ -1548,6 +1751,13 @@ async fn udp_nat_listen(
             init_packet,
         )
         .await?;
+        if let Some(won) = &won {
+            if won.swap(true, Ordering::AcqRel) {
+                log::info!("p2p: IPv6 UDP connected but another IPv6 path already won");
+                return Ok(());
+            }
+        }
+        log::info!("p2p: won IPv6 UDP from {peer_addr}");
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
@@ -1858,6 +2068,8 @@ mod tests {
                 msg_punch,
                 connection_meta(None, None),
                 None,
+                crate::direct_p2p::PortHint::default(),
+                0,
             )
             .await
             .expect("declined is not an error, and not a listen");

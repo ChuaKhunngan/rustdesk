@@ -1,0 +1,72 @@
+# hbbs: forward direct-path candidates
+
+`0001-forward-p2p-candidates.patch` is against **rustdesk-server master `691a45e851f68fd7144d5936990a7f7eab9278b4`** (`src/rendezvous_server.rs` only). hbbr does not change.
+
+The patch makes hbbs:
+
+1. Answer `TestNatRequest` on UDP 21116 with the source port it actually sees (same response TCP already sends).
+2. Accept `PunchHoleSent` on that UDP socket, and set `PunchHoleResponse.is_udp` so the controller punches the observed UDP port instead of the TCP one.
+3. Copy these fields through instead of dropping them:
+   - `PunchHoleRequest` → `PunchHole`: `udp_port`, `force_relay`, `upnp_port`, `socket_addr_v6`
+   - `PunchHoleRequest` → `FetchLocalAddr`: `socket_addr_v6`
+   - `PunchHoleSent` → `PunchHoleResponse`: `upnp_port`, `socket_addr_v6`, and `is_udp` when the sent message arrived on UDP
+   - `LocalAddr` → `PunchHoleResponse`: `socket_addr_v6`
+
+`RelayResponse` is already forwarded as a whole struct, so `upnp_port` and `socket_addr_v6` on that message need no extra copy.
+
+No new protobuf fields. `udp_port`'s low 16 bits are still the mapped port; this client also stores an allocation hint in the high bits. An old peer truncates with `as u16` and keeps working. `upnp_port` is a real UDP port (0 if the router has no mapping).
+
+## Deploy
+
+The running hbbs on this network is rustdesk-server master plus the UDP NAT-test / `udp_port` / `force_relay` / `is_udp` behavior. If `git apply` stops on a hunk you already have, do not force it. Put the missing fields into the struct literals by hand:
+
+```rust
+msg_out.set_punch_hole(PunchHole {
+    socket_addr,
+    nat_type: ph.nat_type,
+    relay_server,
+    udp_port: ph.udp_port,
+    force_relay: ph.force_relay,
+    upnp_port: ph.upnp_port,
+    socket_addr_v6: ph.socket_addr_v6,
+    ..Default::default()
+});
+```
+
+```rust
+let mut p = PunchHoleResponse {
+    socket_addr: AddrMangle::encode(addr).into(),
+    pk: self.get_pk(&phs.version, phs.id).await,
+    relay_server: phs.relay_server.clone(),
+    is_udp,
+    upnp_port: phs.upnp_port,
+    socket_addr_v6: phs.socket_addr_v6,
+    ..Default::default()
+};
+```
+
+`handle_hole_sent` takes the new `is_udp: bool`. The UDP arm passes `true`, the TCP arm passes `false`.
+
+From a clean master:
+
+```bash
+git clone https://github.com/rustdesk/rustdesk-server.git
+cd rustdesk-server
+git checkout 691a45e851f68fd7144d5936990a7f7eab9278b4
+git apply --check /path/to/0001-forward-p2p-candidates.patch
+git apply /path/to/0001-forward-p2p-candidates.patch
+cargo build --release --bin hbbs
+```
+
+Replace only the hbbs binary. Keep the unit, keys, database, and arguments. Confirm UDP 21116 is open, then restart hbbs. hbbr stays as it is.
+
+Without this build, IPv6 addresses and UPnP ports in the punch messages are dropped, and a symmetric peer can only be reached by the fixed spray around the NAT-test port. With it, both sides see each other's IPv6 address and mapped port on the first punch.
+
+## What you should see
+
+Controller log, after the server is updated:
+
+- `p2p: trying IPv6 UDP to [2001:…]`
+- `p2p: UDP punch to … upnp=<port>` with `upnp` greater than 0 when the controlled router mapped a port
+
+If `upnp` stays 0 and there is no IPv6 line, the server is still dropping those fields, or that side has no mapping and no global IPv6.

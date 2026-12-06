@@ -79,3 +79,4 @@ pub mod virtual_display_manager;
 
 mod kcp_stream;
 mod kcp_input_lane;
+mod direct_p2p;

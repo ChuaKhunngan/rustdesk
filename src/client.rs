@@ -1000,6 +1000,23 @@ impl Client {
             .and_then(|socket| socket.local_addr().ok())
             .map(|addr| addr.port())
             .unwrap_or(0);
+        let mut punch_extras = Vec::new();
+        if let Some(sock) = udp.0.clone() {
+            for _ in 0..2 {
+                if let Ok(extra) = UdpSocket::bind("0.0.0.0:0").await {
+                    punch_extras.push(Arc::new(extra));
+                }
+            }
+            let mut stun = vec![sock];
+            stun.extend(punch_extras.iter().cloned());
+            crate::direct_p2p::learn_egress(
+                &stun,
+                &crate::rendezvous_ports::host_of(&rendezvous_server),
+                &crate::rendezvous_ports::probe_ports(),
+                &Config::get_id(),
+            )
+            .await;
+        }
         let info = crate::direct_p2p::our_direct_info(lan_port);
         if info.hard {
             log::info!("p2p: egress IP varies");
@@ -1008,6 +1025,12 @@ impl Client {
         crate::direct_p2p::write_direct_blob(
             &mut punch_request,
             &crate::direct_p2p::encode_direct(&info),
+        );
+        crate::rendezvous_ports::write_reach(&mut punch_request);
+        crate::direct_p2p::write_text(
+            &mut punch_request,
+            crate::direct_p2p::SENDER_FIELD,
+            &Config::get_id(),
         );
         msg_out.set_punch_hole_request(punch_request);
         let webrtc_session_key = webrtc_offerer
@@ -1069,6 +1092,11 @@ impl Client {
                             .targets();
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
+                            let ips = crate::direct_p2p::read_text(
+                                &ph,
+                                crate::direct_p2p::IPS_FIELD,
+                            );
+                            let punch_is_udp = ph.is_udp;
                             signed_id_pk = ph.pk.into();
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             peer_upnp_port = crate::direct_p2p::unpack_port_hint(ph.upnp_port).port;
@@ -1076,6 +1104,18 @@ impl Client {
                                 &ph.relay_server,
                                 &rendezvous_server,
                             );
+                            if !ips.is_empty() {
+                                log::info!("p2p: peer egress set=[{ips}]");
+                            }
+                            if punch_is_udp {
+                                for addr in
+                                    crate::direct_p2p::egress_targets(&ips, peer_addr.port())
+                                {
+                                    if !peer_targets.contains(&addr) {
+                                        peer_targets.push(addr);
+                                    }
+                                }
+                            }
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             // Leave the NAT-test socket unconnected. Connecting it would pin
@@ -1445,6 +1485,7 @@ impl Client {
                 peer_upnp_port,
                 local_symmetric,
                 peer_targets,
+                punch_extras,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1561,6 +1602,7 @@ impl Client {
         peer_upnp_port: u16,
         local_symmetric: bool,
         peer_targets: Vec<SocketAddr>,
+        punch_extras: Vec<Arc<UdpSocket>>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1677,7 +1719,8 @@ impl Client {
                 crate::direct_p2p::PortHint::plain(peer.port()),
                 !local_symmetric,
             )
-            .with_peer_targets(peer_targets);
+            .with_peer_targets(peer_targets)
+            .with_extras(punch_extras);
             log::info!(
                 "p2p: UDP punch to {peer} upnp={peer_upnp_port} exact={} predicted={} local_symmetric={local_symmetric}",
                 plan.exact.len(),
@@ -1697,8 +1740,9 @@ impl Client {
                         win.peer,
                         win.probes_sent
                     );
-                    udp_socket_nat.connect(win.peer).await?;
-                    let (conn, kcp, _) = kcp_connect_only(udp_socket_nat, connect_timeout).await?;
+                    let sock = win.socket.clone();
+                    sock.connect(win.peer).await?;
+                    let (conn, kcp, _) = kcp_connect_only(sock, connect_timeout).await?;
                     Ok((conn, kcp, win.path, true))
                 }
                 .boxed(),
@@ -2102,7 +2146,7 @@ impl Client {
                 relay_server,
                 secure,
             );
-            msg_out.set_request_relay(RequestRelay {
+            let mut request = RequestRelay {
                 id: peer.to_owned(),
                 token: token.to_owned(),
                 uuid: uuid.clone(),
@@ -2110,7 +2154,9 @@ impl Client {
                 secure,
                 switch_code: switch_code.to_owned(),
                 ..Default::default()
-            });
+            };
+            crate::rendezvous_ports::write_reach(&mut request);
+            msg_out.set_request_relay(request);
             socket.send(&msg_out).await?;
             log::info!("p2p: relay request sent, waiting up to 4s for the response");
 

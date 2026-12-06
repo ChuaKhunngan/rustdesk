@@ -697,6 +697,7 @@ impl RendezvousMediator {
         crate::direct_p2p::warm_gateway();
         let explicit = crate::rendezvous_ports::has_explicit_port(&host);
         let host = crate::rendezvous_ports::resolve_one(host).await;
+        crate::rendezvous_ports::ensure_probed(&host).await;
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         let res = if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
             || Config::is_proxy()
@@ -1100,8 +1101,12 @@ impl RendezvousMediator {
     }
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
-        let peer_targets =
+        let mut peer_targets =
             crate::direct_p2p::decode_direct(&crate::direct_p2p::read_direct_blob(&ph)).targets();
+        let peer_ips = crate::direct_p2p::read_text(&ph, crate::direct_p2p::IPS_FIELD);
+        if !peer_ips.is_empty() {
+            log::info!("p2p: peer egress set=[{peer_ips}]");
+        }
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (peer_addr, Instant::now());
@@ -1210,6 +1215,11 @@ impl RendezvousMediator {
         };
         if udp_hint.port > 0 {
             peer_addr.set_port(udp_hint.port);
+            for addr in crate::direct_p2p::egress_targets(&peer_ips, udp_hint.port) {
+                if !peer_targets.contains(&addr) {
+                    peer_targets.push(addr);
+                }
+            }
             self.punch_udp_hole(
                 peer_addr,
                 server,
@@ -1282,6 +1292,21 @@ impl RendezvousMediator {
         peer_targets: Vec<SocketAddr>,
     ) -> ResultType<()> {
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let mut extras = Vec::new();
+        for _ in 0..2 {
+            if let Ok(extra) = hbb_common::tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                extras.push(Arc::new(extra));
+            }
+        }
+        let mut stun = vec![socket.clone()];
+        stun.extend(extras.iter().cloned());
+        crate::direct_p2p::learn_egress(
+            &stun,
+            &crate::rendezvous_ports::host_of(&self.host),
+            &crate::rendezvous_ports::probe_ports(),
+            &Config::get_id(),
+        )
+        .await;
         let won = Arc::new(AtomicBool::new(false));
         if let Ok(local) = socket.local_addr() {
             if let Some(mapped) =
@@ -1347,7 +1372,8 @@ impl RendezvousMediator {
         // The home-router side sprays. A symmetric peer (the phone hotspot) sends
         // to one port of ours; we have to cover the port their NAT actually used.
         let plan = crate::direct_p2p::PunchPlan::v4(peer_addr, peer_upnp, peer_hint, true)
-            .with_peer_targets(peer_targets);
+            .with_peer_targets(peer_targets)
+            .with_extras(extras);
         log::info!(
             "p2p: spraying UDP toward {} exact={} predicted={} peer_class={:?}",
             peer_addr,
@@ -1376,9 +1402,10 @@ impl RendezvousMediator {
             win.peer,
             win.probes_sent
         );
-        socket_cloned.connect(win.peer).await?;
+        let sock = win.socket.clone();
+        sock.connect(win.peer).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
-            socket_cloned,
+            sock,
             Duration::from_millis(CONNECT_TIMEOUT as _),
             win.init,
         )
@@ -1420,6 +1447,9 @@ impl RendezvousMediator {
             no_register_device: Config::no_register_device(),
             ..Default::default()
         });
+        if let Some(rendezvous_message::Union::RegisterPk(pk)) = msg_out.union.as_mut() {
+            crate::rendezvous_ports::write_reach(pk);
+        }
         socket.send(&msg_out).await?;
         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
         Ok(())
@@ -1466,6 +1496,9 @@ impl RendezvousMediator {
             serial,
             ..Default::default()
         });
+        if let Some(rendezvous_message::Union::RegisterPeer(peer)) = msg_out.union.as_mut() {
+            crate::rendezvous_ports::write_reach(peer);
+        }
         socket.send(&msg_out).await?;
         Ok(())
     }

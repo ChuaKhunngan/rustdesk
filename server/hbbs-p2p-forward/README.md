@@ -65,6 +65,8 @@ git apply --check /path/to/0005-advertise-configured-relay.patch
 git apply /path/to/0005-advertise-configured-relay.patch
 git apply --check /path/to/0006-extra-rendezvous-ports.patch
 git apply /path/to/0006-extra-rendezvous-ports.patch
+git apply --check /path/to/0007-negotiate-relay-and-egress.patch
+git apply /path/to/0007-negotiate-relay-and-egress.patch
 cargo build --release --bin hbbs
 ```
 
@@ -86,6 +88,8 @@ An empty frame every 20 seconds is the heartbeat. The `RegisterPk` OK sets `keep
 `0004-tcp-sink-for-replies.patch` keeps the write half of every TCP/WS connection until that connection closes and sends punch and relay replies on it. A missing sink is logged as `p2p: no TCP sink for …, not sending UDP`. Those replies are not written to the UDP socket, whose source port is 21116 and is blocked on the way back to a client that dialed 31116.
 
 `0005-advertise-configured-relay.patch` rewrites `relay_server` on forwarded `PunchHole`, `RequestRelay`, `RelayResponse`, and `PunchHoleResponse` to the `-r` address when the value is empty or names the same host. A client that registered on 21116 and derived relay 21117 is told to use `-r` (for example `82.108.73.185:31117`). A relay on a different host is left as sent. The LAN `local_ip` rewrite still applies when the peer is on the server LAN.
+
+`0007-negotiate-relay-and-egress.patch` records each peer's recent public IPs and the relay ports it reported. Forwarded punch and relay messages use a relay in the intersection of the two reports, preferring `-r`. A peer that reports nothing is assumed to reach the relay next to its rendezvous port (`31116` → `31117`) and `-r`. Field 22 on `PunchHole` and `PunchHoleResponse` is the IP list. Old clients ignore it.
 
 `0006-extra-rendezvous-ports.patch` listens for the same rendezvous protocol on extra ports. `-p` stays the primary port (21116, plus 21115 and 21118). `--extra-ports 31116,443,3478,8443` adds UDP and TCP on each of those, and TCP on port-1 (31115, 442, 3477, 8442) for the NAT test and online query. A peer registered on an extra UDP port is answered from that port. With no `--extra-ports`, hbbs behaves as before. hbbr is unchanged: keep the 31117 → 21117 redirect, and do not redirect a port hbbs itself binds. Remove the rendezvous redirects (31115 and 31116) only after this binary is running with `--extra-ports`, or those packets still land on 21116 and the extra sockets stay idle.
 

@@ -15,7 +15,12 @@ Search the log for `p2p:`. The line that says `path won:` or `won` is the one th
 | `p2p: won predicted from …` | The working source port was not the one hbbs observed. The cone side's spray hit the symmetric side's real mapping. |
 | `p2p: won LAN` | A private or unique-local address connected. Tried for 400ms before the public punch. |
 | `p2p: won UDP` | Ordinary UDP punch: the observed port was the right one (cone or restricted-cone NAT). |
-| `p2p: rendezvous port <p> selected` | The ID server had no port. `<p>` is the group that answered (`21116` or `31116` unless `rendezvous-port-candidates` overrides it). |
+| `p2p: rendezvous ports reachable=[…]` | Every probed port that returned a real hbbs reply, tagged `/udp` or `/tcp`. UDP wins when both answered. |
+| `p2p: rendezvous port <p> selected` | The ID server had no port. `<p>` is the first UDP answer, else the first TCP answer, from `21116`, `31116`, `3478`, `8443`, `443`. |
+| `p2p: relay negotiated <host:port>` | hbbs chose a relay both peers can open (`21117` or `31117` today). The client dials that address and does not rewrite it. |
+| `p2p: egress set=[…]` | NAT tests from the punch socket, across the rendezvous ports, saw these public IPs. |
+| `p2p: peer egress set=[…]` | hbbs has seen the other peer on these public IPs. The punch aims at each of them on the preserved UDP port. |
+| `p2p: punch candidate won <ip:port>` | A probe to that address was the one that came back. KCP and the input channel use the socket that received it. |
 | `p2p: egress IP varies` | NAT tests saw more than one public IP. This side does not spray extra public ports. |
 | `p2p: input priority channel active` | Mouse, keyboard, and touch are sent ahead of video. A second KCP channel is used when both peers support it. |
 | `p2p: won TCP` / `p2p: won UPnP TCP` | TCP connected, either the usual simultaneous-open punch or a connect to the mapped port. |
@@ -86,15 +91,19 @@ hbbs only sends `FetchLocalAddr` when both peers show the same public IP. A fire
 
 Each side now puts its LAN sockets (private IPv4 and unique-local IPv6, plus the local UDP port) and, once two NAT tests disagree, a short list of recent egress addresses into an extra protobuf field (`20`) on `PunchHoleRequest` / `PunchHole` / `PunchHoleSent` / `PunchHoleResponse`. Old clients ignore the field. hbbs built before `0003-forward-direct-candidates.patch` drops it; the punch then behaves as before. With that patch deployed, the punch tries the LAN addresses for 400ms before the public targets, in the same 3 second budget, and the relay still starts at 1.5s. A LAN win logs `p2p: won LAN`. On macOS, `default_net` often reports no gateway; the routing table (`route -n get default`) and the address used to reach the internet are used instead. The local address hbbs returns (`is_local: true`) is also tried as a LAN target. If that and the relay response are silent, the client connects to hbbr with the uuid it already sent instead of waiting out the full rendezvous timeout. Replies to a TCP punch or relay request stay on that TCP connection. `p2p: no TCP sink for …, not sending UDP` means hbbs refused to aim a UDP packet at a TCP source port. Unreachable LAN addresses time out inside that punch; they do not add a separate wait.
 
-If the NAT tests report more than one public IP, the log says `p2p: egress IP varies` and this side stops spraying extra public ports (each new destination would only mint another mapping). The other side still aims at the advertised port, the UPnP port, and IPv6. When both sides vary, those public probes miss and the relay at 1.5s is the path that completes.
+If the NAT tests report more than one public IP, the log says `p2p: egress IP varies` and this side stops spraying extra public ports (each new destination would only mint another mapping). It still sends to every public IP hbbs recorded for the peer, on the UDP port that NAT kept.
+
+## Office multi-egress
+
+The office NAT keeps the source port and picks a different public IP per flow, from a small set. hbbs remembers each public IP it sees for a peer (registration, NAT test, punch) for ten minutes and puts the list in protobuf field 22 of `PunchHole` and `PunchHoleResponse`. Old clients ignore the field. Both sides then punch every IP in that list at the preserved UDP port, for up to six seconds when the list has more than one address, from the main punch socket and two extra local sockets. The first reply wins. `p2p: punch candidate won` names it, and KCP plus the input channel run on the socket that received it.
 
 ## Rendezvous port groups
 
-If the ID server is set without a port, the client probes `21116` and `31116` together (UDP `TestNat` and a TCP connect) and uses the first that answers. NAT-test is that port minus 1, the relay is plus 1, and WebSocket is plus 2. The choice is cached for the current default gateway and dropped if registration then fails. An ID server that already contains a port is used as typed. The list is `RENDEZVOUS_PORT_CANDIDATES` in `src/rendezvous_ports.rs`; set the option `rendezvous-port-candidates` to a comma-separated list to override it.
+If the ID server is set without a port, the client probes `21116`, `31116`, `3478`, `8443`, and `443` together. A port counts only when UDP or TCP returns a parsed hbbs reply. The first UDP answer wins; TCP is the fallback. The same probe checks TCP `31117` and `21117` and reports the open ones on registration (protobuf field 23). hbbs picks a relay in the intersection and prefers `-r` when both sides listed it. An old client that sends no list is treated as able to reach the relay next to the port it registered on (`31116` means `31117`) and `-r`. An ID server that already contains a port is still used as typed; the probe still runs so the reachable set is known. The choice is cached for the current default gateway and dropped if registration then fails. Set `rendezvous-port-candidates` to override the rendezvous list.
 
-When hbbs hands back a relay on the same host, the client rewrites the relay port to the group it actually reached, so a network that blocks `21117` still uses `31117`. The log line is `p2p: rendezvous port <p> selected`.
+A relay hbbs returns is dialed as given. The log line is `p2p: relay negotiated <host:port>`.
 
-A third group is worth adding on the VPS only if some network blocks both `21116` and `31116`. `3478` (and `3477`–`3481` around it) is the useful one: outbound UDP `3478` was confirmed open from the office. Point iptables `REDIRECT` of that range at `21115`–`21119`. The client will not probe it until `rendezvous-port-candidates` includes `3478`.
+hbbr stays the official binary. `21117` is its listen port and `31117` is the existing redirect. Do not redirect `443`, `3478`, or `8443` onto hbbr: hbbs is bound to those. No further redirect is required while both networks can open `31117`.
 
 ## Input ahead of video
 

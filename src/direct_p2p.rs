@@ -37,6 +37,12 @@ pub const LAN_HEAD_START: Duration = Duration::from_millis(400);
 /// Deployed hbbs drops it until the 0003 patch copies it through.
 pub const DIRECT_FIELD: u32 = 20;
 pub const EGRESS_FIELD: u32 = 21;
+/// Comma-separated public IPs hbbs has observed for the other peer.
+pub const IPS_FIELD: u32 = 22;
+/// Comma-separated relay ports this client can reach.
+pub const REACH_FIELD: u32 = 23;
+/// Peer id on a NAT test, so hbbs can file the source address under that id.
+pub const SENDER_FIELD: u32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingClass {
@@ -228,6 +234,8 @@ pub struct PunchPlan {
     pub lan: Vec<SocketAddr>,
     pub advertised_port: u16,
     pub upnp_port: u16,
+    /// Extra local UDP sockets. They send the same probes so more egress flows exist.
+    pub extras: Vec<std::sync::Arc<UdpSocket>>,
 }
 
 impl PunchPlan {
@@ -267,7 +275,13 @@ impl PunchPlan {
             lan: Vec::new(),
             advertised_port: advertised,
             upnp_port: upnp,
+            extras: Vec::new(),
         }
+    }
+
+    pub fn with_extras(mut self, extras: Vec<std::sync::Arc<UdpSocket>>) -> Self {
+        self.extras = extras;
+        self
     }
 
     /// LAN addresses are probed immediately. Other extra sockets (recent egress
@@ -345,6 +359,46 @@ fn parse_addrs(text: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+pub fn write_text(msg: &mut impl hbb_common::protobuf::Message, field: u32, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    msg.mut_special_fields()
+        .mut_unknown_fields()
+        .add_length_delimited(field, text.as_bytes().to_vec());
+}
+
+pub fn read_text(msg: &impl hbb_common::protobuf::Message, field: u32) -> String {
+    match msg.special_fields().unknown_fields().get(field) {
+        Some(hbb_common::protobuf::UnknownValueRef::LengthDelimited(bytes)) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+/// One socket per public IP, all on the port the NAT kept.
+pub fn egress_targets(ips: &str, port: u16) -> Vec<SocketAddr> {
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in ips.split([',', ' ']) {
+        let Ok(ip) = item.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_unspecified() || ip.is_loopback() || is_lan_ip(ip) {
+            continue;
+        }
+        let addr = SocketAddr::new(ip, port);
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out.truncate(8);
+    out
+}
+
 pub fn write_direct_blob(msg: &mut impl hbb_common::protobuf::Message, blob: &str) {
     if blob.is_empty() {
         return;
@@ -376,6 +430,83 @@ pub fn note_egress_from_nat(msg: &TestNatResponse) {
         return;
     };
     note_egress(ip, msg.port as u16);
+}
+
+/// Send NAT tests from the punch sockets to every rendezvous port and collect
+/// the public addresses hbbs writes back. Two passes, so a load-balanced NAT
+/// can show more than one egress IP.
+pub async fn learn_egress(
+    sockets: &[std::sync::Arc<UdpSocket>],
+    host: &str,
+    ports: &[u16],
+    id: &str,
+) -> Vec<IpAddr> {
+    if sockets.is_empty() || host.is_empty() || ports.is_empty() {
+        return Vec::new();
+    }
+    let mut req = TestNatRequest::default();
+    write_text(&mut req, SENDER_FIELD, id);
+    let mut msg = RendezvousMessage::new();
+    msg.set_test_nat_request(req);
+    let Ok(bytes) = msg.write_to_bytes() else {
+        return Vec::new();
+    };
+    for _ in 0..2 {
+        for socket in sockets {
+            for port in ports {
+                let dest = format!("{host}:{port}");
+                socket.send_to(&bytes, dest).await.ok();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut found = Vec::new();
+    let mut buf = [0u8; 1500];
+    while Instant::now() < deadline {
+        let mut progress = false;
+        for socket in sockets {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                break;
+            }
+            let wait = rest.min(Duration::from_millis(40));
+            if let Ok(Ok((n, _))) = timeout(wait, socket.recv_from(&mut buf)).await {
+                progress = true;
+                if let Some(ip) = egress_ip_from_nat(&buf[..n]) {
+                    note_egress(ip, 1);
+                    if !found.contains(&ip) {
+                        found.push(ip);
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if !found.is_empty() {
+        log::info!(
+            "p2p: egress set=[{}]",
+            found
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    found
+}
+
+fn egress_ip_from_nat(buf: &[u8]) -> Option<IpAddr> {
+    let msg = RendezvousMessage::parse_from_bytes(buf).ok()?;
+    let resp = match msg.union {
+        Some(rendezvous_message::Union::TestNatResponse(resp)) => resp,
+        _ => return None,
+    };
+    let text = read_text(&resp, EGRESS_FIELD);
+    let ip = text.parse::<IpAddr>().ok()?;
+    (!ip.is_unspecified() && !ip.is_loopback() && !is_lan_ip(ip)).then_some(ip)
 }
 
 pub fn note_egress(ip: IpAddr, port: u16) {
@@ -528,6 +659,41 @@ pub struct PunchWin {
     pub path: &'static str,
     pub init: Option<bytes::BytesMut>,
     pub probes_sent: u32,
+    /// The local socket the winning packet arrived on. KCP uses this one.
+    pub socket: std::sync::Arc<UdpSocket>,
+}
+
+async fn recv_first(
+    sockets: &[std::sync::Arc<UdpSocket>],
+) -> (usize, std::io::Result<(Vec<u8>, SocketAddr)>) {
+    use hbb_common::futures_util::future::select_all;
+    if sockets.is_empty() {
+        return (
+            0,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no punch socket",
+            )),
+        );
+    }
+    let futs: Vec<_> = sockets
+        .iter()
+        .cloned()
+        .map(|socket| {
+            Box::pin(async move {
+                let mut buf = vec![0u8; 1500];
+                match socket.recv_from(&mut buf).await {
+                    Ok((n, from)) => {
+                        buf.truncate(n);
+                        Ok((buf, from))
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+        })
+        .collect();
+    let (res, idx, _) = select_all(futs).await;
+    (idx, res)
 }
 
 /// Probe `plan` until a punch acknowledgement (connector) or the peer's first
@@ -556,15 +722,33 @@ pub async fn punch_candidates(
     let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
     let probe = punch_packet(&PUNCH_PROBE, tid);
     let mut data = [0u8; 1500];
-    loop {
-        match socket.try_recv_from(&mut data) {
-            Ok(_) => {}
-            Err(_) => break,
+    let sockets: Vec<std::sync::Arc<UdpSocket>> = std::iter::once(socket.clone())
+        .chain(plan.extras.iter().cloned())
+        .collect();
+    for sock in &sockets {
+        loop {
+            match sock.try_recv_from(&mut data) {
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
     }
 
     let phase1 = Duration::from_millis(350);
-    let deadline = Duration::from_secs(3);
+    let public_ips: std::collections::HashSet<IpAddr> = plan
+        .exact
+        .iter()
+        .chain(plan.predicted.iter())
+        .map(|addr| addr.ip())
+        .filter(|ip| !is_lan_ip(*ip))
+        .collect();
+    // Several public IPs means the NAT is spreading flows. Keep spraying longer
+    // than the single-address punch; relay is already racing underneath.
+    let deadline = if public_ips.len() > 1 {
+        Duration::from_secs(6)
+    } else {
+        Duration::from_secs(3)
+    };
     let mut retry = Duration::from_millis(30);
     let max_interval = Duration::from_millis(200);
     let started = Instant::now();
@@ -596,54 +780,64 @@ pub async fn punch_candidates(
                 let elapsed = started.elapsed();
                 let public_ok = elapsed >= head;
                 let spray = elapsed >= head + phase1;
-                for dest in plan
+                let dests: Vec<SocketAddr> = plan
                     .lan
                     .iter()
                     .chain(plan.exact.iter().filter(|_| public_ok))
                     .chain(plan.predicted.iter().filter(|_| spray))
-                {
-                    if socket.send_to(&probe, *dest).await.is_ok() {
-                        probes_sent += 1;
+                    .copied()
+                    .collect();
+                for sock in &sockets {
+                    for dest in &dests {
+                        if sock.send_to(&probe, *dest).await.is_ok() {
+                            probes_sent += 1;
+                        }
                     }
                 }
                 retry = std::cmp::min(retry.mul_f64(1.5), max_interval);
                 next_probe = Instant::now() + retry;
             }
-            res = socket.recv_from(&mut data) => match res {
+            (idx, res) = recv_first(&sockets) => match res {
                 Err(e) => {
                     log::trace!("p2p: punch recv error (treated as loss): {e}");
                     hbb_common::sleep(0.01).await;
                 }
-                Ok((n, from)) => {
+                Ok((bytes, from)) => {
                     if !accepts_from(&plan, from) {
                         continue;
                     }
-                    let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    let n = bytes.len();
+                    let ack = punch_tid(&bytes, &PUNCH_ACK);
                     if ack == Some(tid) {
+                        log::info!("p2p: punch candidate won {from}");
                         if !listen {
                             return Ok(PunchWin {
                                 path: win_path(&plan, from),
                                 peer: from,
                                 init: None,
                                 probes_sent,
+                                socket: sockets.get(idx).cloned().unwrap_or_else(|| socket.clone()),
                             });
                         }
                         acked = true;
-                    } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                    } else if let Some(peer_tid) = punch_tid(&bytes, &PUNCH_PROBE) {
                         probes_seen += 1;
-                        socket
-                            .send_to(&punch_packet(&PUNCH_ACK, peer_tid), from)
-                            .await
-                            .ok();
+                        if let Some(sock) = sockets.get(idx) {
+                            sock.send_to(&punch_packet(&PUNCH_ACK, peer_tid), from)
+                                .await
+                                .ok();
+                        }
                     } else if ack.is_none() && n > 0 && n != PUNCH_PACKET_LEN {
-                        if rendezvous_message_is_nat_test(&data[..n]) {
+                        if rendezvous_message_is_nat_test(&bytes) {
                             continue;
                         }
+                        log::info!("p2p: punch candidate won {from}");
                         return Ok(PunchWin {
                             path: win_path(&plan, from),
                             peer: from,
-                            init: Some(bytes::BytesMut::from(&data[..n])),
+                            init: Some(bytes::BytesMut::from(&bytes[..])),
                             probes_sent,
+                            socket: sockets.get(idx).cloned().unwrap_or_else(|| socket.clone()),
                         });
                     }
                 }
@@ -1180,6 +1374,21 @@ mod tests {
     }
 
     #[test]
+    fn egress_targets_use_the_preserved_port() {
+        let targets = egress_targets(
+            "202.86.180.130, 182.93.37.138, 10.0.0.4, not-an-ip",
+            59419,
+        );
+        assert_eq!(
+            targets,
+            vec![
+                "202.86.180.130:59419".parse().unwrap(),
+                "182.93.37.138:59419".parse().unwrap(),
+            ]
+        );
+        assert!(egress_targets("202.86.180.130", 0).is_empty());
+    }
+
     fn pack_roundtrip_and_low_16_is_the_port() {
         let hint = PortHint {
             port: 42547,

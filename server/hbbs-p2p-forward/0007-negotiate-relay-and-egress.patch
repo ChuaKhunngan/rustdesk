@@ -1,0 +1,405 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 2507a16..8f27e4e 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -169,6 +169,94 @@ fn advertise_relay(configured: &str, supplied: &str) -> String {
+     relay
+ }
+ 
++const IP_WINDOW: Duration = Duration::from_secs(600);
++const MAX_PEER_IPS: usize = 8;
++const IPS_FIELD: u32 = 22;
++const REACH_FIELD: u32 = 23;
++const SENDER_FIELD: u32 = 24;
++
++fn read_unknown_str(msg: &impl hbb_common::protobuf::Message, field: u32) -> String {
++    match msg.special_fields().unknown_fields().get(field) {
++        Some(hbb_common::protobuf::UnknownValueRef::LengthDelimited(bytes)) => {
++            String::from_utf8_lossy(bytes).into_owned()
++        }
++        _ => String::new(),
++    }
++}
++
++fn parse_relay_ports(blob: &str) -> Vec<u16> {
++    let mut ports = Vec::new();
++    for item in blob.split([',', ' ', ';']) {
++        let Ok(port) = item.trim().parse::<u16>() else {
++            continue;
++        };
++        if port > 0 && !ports.contains(&port) {
++            ports.push(port);
++        }
++    }
++    ports
++}
++
++fn relay_port_of(addr: &str) -> Option<u16> {
++    let addr = addr.trim();
++    let (_, port) = addr.rsplit_once(':')?;
++    let port = port.parse::<u16>().ok()?;
++    (port > 0).then_some(port)
++}
++
++fn remember_ip(ips: &mut Vec<(IpAddr, Instant)>, ip: IpAddr, now: Instant) {
++    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
++        return;
++    }
++    ips.retain(|(_, seen)| now.saturating_duration_since(*seen) < IP_WINDOW);
++    if let Some(slot) = ips.iter_mut().find(|(have, _)| *have == ip) {
++        slot.1 = now;
++        return;
++    }
++    if ips.len() >= MAX_PEER_IPS {
++        ips.remove(0);
++    }
++    ips.push((ip, now));
++}
++
++fn ip_csv(ips: &[(IpAddr, Instant)], now: Instant) -> String {
++    ips.iter()
++        .filter(|(_, seen)| now.saturating_duration_since(*seen) < IP_WINDOW)
++        .map(|(ip, _)| ip.to_string())
++        .collect::<Vec<_>>()
++        .join(",")
++}
++
++/// No report means "the rendezvous port they registered on, plus -r".
++fn ports_for_peer(reported: &[u16], listen_port: u16, configured: u16) -> Vec<u16> {
++    if !reported.is_empty() {
++        return reported.to_vec();
++    }
++    let mut ports = Vec::new();
++    if matches!(listen_port, 21116 | 31116) {
++        ports.push(listen_port + 1);
++    }
++    if configured > 0 && !ports.contains(&configured) {
++        ports.push(configured);
++    }
++    ports
++}
++
++fn pick_common_relay(configured: u16, requester: &[u16], target: &[u16]) -> u16 {
++    let mut common: Vec<u16> = requester
++        .iter()
++        .copied()
++        .filter(|port| target.contains(port))
++        .collect();
++    if common.is_empty() {
++        return configured;
++    }
++    if configured > 0 && common.contains(&configured) {
++        return configured;
++    }
++    common.remove(0)
++}
++
+ // An online query for about 5000 ids is the largest message a client sends here.
+ const DEFAULT_MAX_MESSAGE_KB: usize = 64;
+ // A knob that can be turned to unbounded is not a bound.
+@@ -236,6 +324,9 @@ pub struct RendezvousServer {
+     // A reply has to leave from that port: the peer's NAT accepted traffic from it.
+     udp_out: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<(Box<RendezvousMessage>, SocketAddr)>>>>,
+     udp_peer_port: Arc<Mutex<HashMap<SocketAddr, u16>>>,
++    peer_ips: Arc<Mutex<HashMap<String, Vec<(IpAddr, Instant)>>>>,
++    peer_relays: Arc<Mutex<HashMap<String, Vec<u16>>>>,
++    peer_listen: Arc<Mutex<HashMap<String, u16>>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -296,6 +387,9 @@ impl RendezvousServer {
+             tcp_reg: Arc::new(Mutex::new(HashMap::new())),
+             udp_out: Arc::new(Mutex::new(HashMap::new())),
+             udp_peer_port: Arc::new(Mutex::new(HashMap::new())),
++            peer_ips: Arc::new(Mutex::new(HashMap::new())),
++            peer_relays: Arc::new(Mutex::new(HashMap::new())),
++            peer_listen: Arc::new(Mutex::new(HashMap::new())),
+             pm,
+             tx: tx.clone(),
+             relay_servers: Default::default(),
+@@ -528,6 +622,9 @@ impl RendezvousServer {
+                     // B registered
+                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
+                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
++                        let listen = socket.local_addr().map(|a| a.port()).unwrap_or(0);
++                        let reach = read_unknown_str(&rp, REACH_FIELD);
++                        self.note_peer(&rp.id, addr.ip(), listen, &reach).await;
+                         self.update_addr(rp.id, addr, socket).await?;
+                         if self.inner.serial > rp.serial {
+                             let mut msg_out = RendezvousMessage::new();
+@@ -544,6 +641,9 @@ impl RendezvousServer {
+                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                         return Ok(());
+                     }
++                    let listen = socket.local_addr().map(|a| a.port()).unwrap_or(0);
++                    let reach = read_unknown_str(&rk, REACH_FIELD);
++                    self.note_peer(&rk.id, addr.ip(), listen, &reach).await;
+                     let id = rk.id;
+                     let ip = addr.ip().to_string();
+                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+@@ -632,9 +732,14 @@ impl RendezvousServer {
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                     // The controlled side answers a punch on UDP so hbbs can observe the
+                     // mapped source port. is_udp tells the controller to punch that port.
++                    self.note_peer(&phs.id, addr.ip(), 0, "").await;
+                     allow_err!(self.handle_hole_sent(phs, addr, Some(socket), true).await);
+                 }
+                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
++                    let sender = read_unknown_str(&tar, SENDER_FIELD);
++                    if !sender.is_empty() {
++                        self.note_peer(&sender, addr.ip(), 0, "").await;
++                    }
+                     let mut msg_out = RendezvousMessage::new();
+                     let mut res = TestNatResponse {
+                         port: addr.port() as _,
+@@ -732,11 +837,11 @@ impl RendezvousServer {
+                     }
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let peer_addr = peer.read().await.socket_addr;
++                        let reach = read_unknown_str(&rf, REACH_FIELD);
+                         let mut forwarded = relay_request_for_peer(rf, addr);
+-                        forwarded.relay_server = advertise_relay(
+-                            &self.get_relay_server(addr.ip(), peer_addr.ip()),
+-                            &forwarded.relay_server,
+-                        );
++                        forwarded.relay_server = self
++                            .negotiate(&forwarded.id, &reach, &forwarded.relay_server)
++                            .await;
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_request_relay(forwarded);
+                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+@@ -777,12 +882,17 @@ impl RendezvousServer {
+                     return true;
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
++                    self.note_peer(&phs.id, addr.ip(), 0, "").await;
+                     allow_err!(self.handle_hole_sent(phs, addr, None, false).await);
+                 }
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
+                     allow_err!(self.handle_local_addr(la, addr, None).await);
+                 }
+                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
++                    let sender = read_unknown_str(&tar, SENDER_FIELD);
++                    if !sender.is_empty() {
++                        self.note_peer(&sender, addr.ip(), 0, "").await;
++                    }
+                     let mut msg_out = RendezvousMessage::new();
+                     let mut res = TestNatResponse {
+                         port: addr.port() as _,
+@@ -800,6 +910,9 @@ impl RendezvousServer {
+                 }
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
++                        let listen = self.listen_of(addr).await;
++                        let reach = read_unknown_str(&rp, REACH_FIELD);
++                        self.note_peer(&rp.id, addr.ip(), listen, &reach).await;
+                         let request_pk = self.note_tcp_register_peer(&rp.id, addr).await;
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_register_peer_response(RegisterPeerResponse {
+@@ -878,6 +991,9 @@ impl RendezvousServer {
+         if rk.uuid.is_empty() || rk.pk.is_empty() {
+             return;
+         }
++        let listen = self.listen_of(addr).await;
++        let reach = read_unknown_str(&rk, REACH_FIELD);
++        self.note_peer(&rk.id, addr.ip(), listen, &reach).await;
+         let id = rk.id;
+         let ip = addr.ip().to_string();
+         if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+@@ -1154,6 +1270,9 @@ impl RendezvousServer {
+         is_udp: bool,
+     ) -> ResultType<()> {
+         let direct = take_unknown_len(&phs, DIRECT_FIELD);
++        self.note_peer(&phs.id, addr.ip(), 0, "").await;
++        let ips = self.ip_csv(&phs.id).await;
++        let relay_server = self.negotiate(&phs.id, "", &phs.relay_server).await;
+         // punch hole sent from B, tell A that B is ready to be connected
+         let addr_a = AddrMangle::decode(&phs.socket_addr);
+         log::debug!(
+@@ -1166,10 +1285,7 @@ impl RendezvousServer {
+         let mut p = PunchHoleResponse {
+             socket_addr: AddrMangle::encode(addr).into(),
+             pk: self.get_pk(&phs.version, phs.id).await,
+-            relay_server: advertise_relay(
+-                &self.get_relay_server(addr.ip(), addr_a.ip()),
+-                &phs.relay_server,
+-            ),
++            relay_server,
+             is_udp,
+             upnp_port: phs.upnp_port,
+             socket_addr_v6: phs.socket_addr_v6,
+@@ -1179,6 +1295,7 @@ impl RendezvousServer {
+             p.set_nat_type(t);
+         }
+         put_unknown_len(&mut p, DIRECT_FIELD, direct);
++        set_unknown_str(&mut p, IPS_FIELD, &ips);
+         msg_out.set_punch_hole_response(p);
+         self.reply_to_requester(msg_out, addr_a, socket).await
+     }
+@@ -1246,6 +1363,10 @@ impl RendezvousServer {
+     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+         let mut ph = ph;
+         let direct = take_unknown_len(&ph, DIRECT_FIELD);
++        let sender = read_unknown_str(&ph, SENDER_FIELD);
++        let reach = read_unknown_str(&ph, REACH_FIELD);
++        let listen = self.listen_of(addr).await;
++        self.note_peer(&sender, addr.ip(), listen, &reach).await;
+         if !key.is_empty() && ph.licence_key != key {
+             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+             let mut msg_out = RendezvousMessage::new();
+@@ -1295,7 +1416,9 @@ impl RendezvousServer {
+                 }
+                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+             }
+-            relay_server = advertise_relay(&configured_relay, &relay_server);
++            if relay_server != self.inner.local_ip {
++                relay_server = self.negotiate(&id, &reach, &relay_server).await;
++            }
+             let same_intranet: bool = !ws
+                 && (peer_is_lan && is_lan || {
+                     match (peer_addr, addr) {
+@@ -1336,6 +1459,7 @@ impl RendezvousServer {
+                     ..Default::default()
+                 };
+                 put_unknown_len(&mut hole, DIRECT_FIELD, direct);
++                set_unknown_str(&mut hole, IPS_FIELD, &self.ip_csv(&sender).await);
+                 msg_out.set_punch_hole(hole);
+             }
+             Ok((msg_out, Some(peer_addr)))
+@@ -1409,6 +1533,84 @@ impl RendezvousServer {
+         Ok(())
+     }
+ 
++    async fn note_peer(&self, id: &str, ip: IpAddr, listen_port: u16, relays_blob: &str) {
++        if id.is_empty() {
++            return;
++        }
++        {
++            let mut map = self.peer_ips.lock().await;
++            let ips = map.entry(id.to_owned()).or_default();
++            remember_ip(ips, ip, Instant::now());
++        }
++        if listen_port > 0 {
++            self.peer_listen
++                .lock()
++                .await
++                .entry(id.to_owned())
++                .or_insert(listen_port);
++        }
++        let relays = parse_relay_ports(relays_blob);
++        if !relays.is_empty() {
++            self.peer_relays.lock().await.insert(id.to_owned(), relays);
++        }
++    }
++
++    async fn listen_of(&self, addr: SocketAddr) -> u16 {
++        let map = self.udp_peer_port.lock().await;
++        Self::addr_keys(addr)
++            .iter()
++            .find_map(|key| map.get(key).copied())
++            .unwrap_or(0)
++    }
++
++    async fn ip_csv(&self, id: &str) -> String {
++        if id.is_empty() {
++            return String::new();
++        }
++        let map = self.peer_ips.lock().await;
++        match map.get(id) {
++            Some(ips) => ip_csv(ips, Instant::now()),
++            None => String::new(),
++        }
++    }
++
++    async fn negotiate(&self, target_id: &str, requester_blob: &str, supplied: &str) -> String {
++        let configured = self.get_relay_server(
++            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
++            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
++        );
++        let configured_port = relay_port_of(&configured).unwrap_or(0);
++        let requester = parse_relay_ports(requester_blob);
++        let reported = self
++            .peer_relays
++            .lock()
++            .await
++            .get(target_id)
++            .cloned()
++            .unwrap_or_default();
++        let listen = self
++            .peer_listen
++            .lock()
++            .await
++            .get(target_id)
++            .copied()
++            .unwrap_or(0);
++        let target = ports_for_peer(&reported, listen, configured_port);
++        let requester = if requester.is_empty() {
++            relay_port_of(supplied).into_iter().collect()
++        } else {
++            requester
++        };
++        let port = pick_common_relay(configured_port, &requester, &target);
++        let host = relay_host(&configured);
++        if host.is_empty() || port == 0 {
++            return advertise_relay(&configured, supplied);
++        }
++        let chosen = format!("{host}:{port}");
++        log::info!("p2p: relay negotiated {chosen}");
++        chosen
++    }
++
+     async fn note_udp_peer(&self, addr: SocketAddr, port: u16) {
+         let mut map = self.udp_peer_port.lock().await;
+         for key in Self::addr_keys(addr) {
+@@ -1878,6 +2080,7 @@ impl RendezvousServer {
+         key: &str,
+         ws: bool,
+     ) -> ResultType<()> {
++        let local_port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
+         let sink;
+         if ws {
+             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+@@ -1931,12 +2134,14 @@ impl RendezvousServer {
+                     ))),
+                 }
+             }));
++            self.note_udp_peer(addr, local_port).await;
+             self.run_tcp_session(addr, key, ws, sink, incoming).await;
+         } else {
+             let mut framed = Framed::new(stream, BytesCodec::new());
+             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+             let (a, b) = framed.split();
+             sink = Some(Sink::TcpStream(a));
++            self.note_udp_peer(addr, local_port).await;
+             self.run_tcp_session(addr, key, ws, sink, Box::pin(b))
+                 .await;
+         }
+@@ -2221,6 +2426,28 @@ mod tests {
+         assert!(parse_extra_ports(21116, "0, -1, no").is_empty());
+     }
+ 
++    #[test]
++    fn common_relay_prefers_the_configured_port() {
++        assert_eq!(pick_common_relay(31117, &[21117, 31117], &[31117]), 31117);
++        assert_eq!(pick_common_relay(31117, &[21117], &[31117]), 31117);
++        assert_eq!(pick_common_relay(31117, &[21117, 31117], &[21117, 31117]), 31117);
++        assert_eq!(
++            ports_for_peer(&[], 31116, 31117),
++            vec![31117]
++        );
++        assert_eq!(ports_for_peer(&[443], 21116, 31117), vec![443]);
++        let mut ips = Vec::new();
++        let now = Instant::now();
++        remember_ip(&mut ips, "202.86.180.130".parse().unwrap(), now);
++        remember_ip(&mut ips, "182.93.37.138".parse().unwrap(), now);
++        remember_ip(&mut ips, "202.86.180.130".parse().unwrap(), now);
++        assert_eq!(ips.len(), 2);
++        assert_eq!(
++            ip_csv(&ips, now),
++            "202.86.180.130,182.93.37.138"
++        );
++    }
++
+     #[test]
+     fn same_host_relay_uses_the_configured_port() {
+         let configured = "82.108.73.185:31117";

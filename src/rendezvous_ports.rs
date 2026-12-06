@@ -15,13 +15,18 @@ use hbb_common::{
     tokio::{self, net::UdpSocket, time::timeout},
 };
 
-pub const CANDIDATES: &[u16] = &[21116, 31116];
+/// Office UDP allows 3478, 8443 and 443 and blocks 2111x. Home still answers 21116.
+pub const CANDIDATES: &[u16] = &[21116, 31116, 3478, 8443, 443];
+/// hbbr listens on 21117. 31117 is the redirect that the office can open.
+pub const RELAY_CANDIDATES: &[u16] = &[31117, 21117];
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 struct Cache {
     key: String,
     host: String,
     port: u16,
+    relays: Vec<u16>,
+    reachable: String,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -56,12 +61,7 @@ pub async fn resolve_one(host: String) -> String {
         log::info!("p2p: rendezvous port {port} selected");
         return format!("{host}:{port}");
     }
-    if let Some(port) = probe_first(&host).await {
-        *CACHE.lock().unwrap() = Some(Cache {
-            key,
-            host: host.clone(),
-            port,
-        });
+    if let Some(port) = probe_and_store(&key, &host).await {
         log::info!("p2p: rendezvous port {port} selected");
         return format!("{host}:{port}");
     }
@@ -69,20 +69,72 @@ pub async fn resolve_one(host: String) -> String {
     check_port(host, RENDEZVOUS_PORT)
 }
 
-/// Empty relay follows the rendezvous group (`port + 1`). A relay hbbs returned
-/// on the same host is moved onto that same group.
+/// A relay hbbs (or the user) named is used as given. An empty one follows a
+/// relay port this network actually reached, then the rendezvous port plus one.
 pub fn effective_relay(offered: &str, rendezvous: &str) -> String {
     let offered = offered.trim();
-    if offered.is_empty() {
-        let derived = increase_port(rendezvous, 1);
-        log::info!("p2p: relay {derived} from rendezvous {rendezvous}");
-        return derived;
+    if !offered.is_empty() {
+        log::info!("p2p: relay negotiated {offered}");
+        return offered.to_owned();
     }
-    let aligned = align_relay(offered, rendezvous);
-    if aligned != offered {
-        log::info!("p2p: relay {offered} -> {aligned}");
+    if let Some(port) = preferred_relay_port() {
+        if let Some((host, _)) = split_host_port(rendezvous) {
+            let derived = format!("{host}:{port}");
+            log::info!("p2p: relay negotiated {derived}");
+            return derived;
+        }
     }
-    aligned
+    let derived = increase_port(rendezvous, 1);
+    log::info!("p2p: relay {derived} from rendezvous {rendezvous}");
+    derived
+}
+
+pub fn probe_ports() -> Vec<u16> {
+    port_candidates()
+}
+
+pub fn host_of(addr: &str) -> String {
+    split_host_port(addr)
+        .map(|(host, _)| host)
+        .unwrap_or_else(|| addr.trim().to_owned())
+}
+
+/// Probe when registration used an explicit port and the bare-host probe did not run.
+pub async fn ensure_probed(addr: &str) {
+    let Some((host, _)) = split_host_port(addr) else {
+        return;
+    };
+    let key = network_key();
+    if cached(&key, &host).is_some() {
+        return;
+    }
+    probe_and_store(&key, &host).await;
+}
+
+pub fn write_reach(msg: &mut impl hbb_common::protobuf::Message) {
+    let relays = {
+        let cache = CACHE.lock().unwrap();
+        cache.as_ref().map(|cache| cache.relays.clone()).unwrap_or_default()
+    };
+    if relays.is_empty() {
+        return;
+    }
+    let blob = relays
+        .iter()
+        .map(|port| port.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::direct_p2p::write_text(msg, crate::direct_p2p::REACH_FIELD, &blob);
+}
+
+fn preferred_relay_port() -> Option<u16> {
+    let cache = CACHE.lock().unwrap();
+    let relays = cache.as_ref()?.relays.as_slice();
+    if relays.contains(&31117) {
+        Some(31117)
+    } else {
+        relays.first().copied()
+    }
 }
 
 pub fn align_relay(relay: &str, rendezvous: &str) -> String {
@@ -147,7 +199,7 @@ fn choose_port(results: &[(u16, bool, bool)]) -> Option<u16> {
         .map(|(port, _, _)| port)
 }
 
-async fn probe_first(host: &str) -> Option<u16> {
+async fn probe_and_store(key: &str, host: &str) -> Option<u16> {
     let mut jobs = Vec::new();
     for port in port_candidates() {
         let addr = format!("{host}:{port}");
@@ -156,14 +208,69 @@ async fn probe_first(host: &str) -> Option<u16> {
             (port, udp_ok, tcp_ok)
         });
     }
-    let results = join_all(jobs).await;
+    let relay_host = host.to_owned();
+    let (results, relays) = tokio::join!(join_all(jobs), probe_relays(relay_host));
+    let reachable = reachable_list(&results);
+    if !reachable.is_empty() {
+        log::info!("p2p: rendezvous ports reachable=[{reachable}]");
+    }
     let port = choose_port(&results)?;
     let via_udp = results.iter().any(|(p, udp, _)| *p == port && *udp);
     log::info!(
         "p2p: rendezvous port {port} answered {}",
         if via_udp { "UDP" } else { "TCP" }
     );
+    *CACHE.lock().unwrap() = Some(Cache {
+        key: key.to_owned(),
+        host: host.to_owned(),
+        port,
+        relays,
+        reachable,
+    });
     Some(port)
+}
+
+fn reachable_list(results: &[(u16, bool, bool)]) -> String {
+    results
+        .iter()
+        .filter_map(|(port, udp, tcp)| {
+            if *udp {
+                Some(format!("{port}/udp"))
+            } else if *tcp {
+                Some(format!("{port}/tcp"))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn probe_relays(host: String) -> Vec<u16> {
+    let mut jobs = Vec::new();
+    for port in RELAY_CANDIDATES {
+        let addr = format!("{host}:{port}");
+        jobs.push(async move {
+            let ok = probe_relay_tcp(addr).await;
+            (port, ok)
+        });
+    }
+    let mut open = Vec::new();
+    for (port, ok) in join_all(jobs).await {
+        if ok {
+            open.push(*port);
+        }
+    }
+    open
+}
+
+async fn probe_relay_tcp(addr: String) -> bool {
+    timeout(
+        PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect(addr.as_str()),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 fn rendezvous_reply(buf: &[u8]) -> bool {
@@ -276,9 +383,21 @@ mod tests {
             effective_relay("", "82.108.73.185:31116"),
             "82.108.73.185:31117"
         );
+        // hbbs already picked this relay. Do not move it onto the rendezvous group.
+        assert_eq!(
+            effective_relay("82.108.73.185:31117", "82.108.73.185:21116"),
+            "82.108.73.185:31117"
+        );
         assert_eq!(
             effective_relay("82.108.73.185:21117", "82.108.73.185:31116"),
-            "82.108.73.185:31117"
+            "82.108.73.185:21117"
+        );
+    }
+
+    fn reachable_list_prefers_udp_label() {
+        assert_eq!(
+            reachable_list(&[(21116, true, true), (443, false, true), (3478, false, false)]),
+            "21116/udp,443/tcp"
         );
     }
 

@@ -1,0 +1,27 @@
+name: P2P desktop client
+
+# Windows and macOS builds of this branch for manual testing.
+# Artifacts only. upload-artifact is false, so flutter-build's release steps
+# (softprops/action-gh-release, gh release, update metadata) stay skipped.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - direct-transport-p2p
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-desktop:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: false
+      publish-update-metadata: false
+      experimental-direct-transport: true
+      desktop-test-artifacts: true

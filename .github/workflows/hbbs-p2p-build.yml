@@ -45,6 +45,8 @@ jobs:
           set -euo pipefail
           git apply --check ../server/hbbs-p2p-forward/0001-forward-p2p-candidates.patch
           git apply ../server/hbbs-p2p-forward/0001-forward-p2p-candidates.patch
+          git apply --check ../server/hbbs-p2p-forward/0002-tcp-ws-register.patch
+          git apply ../server/hbbs-p2p-forward/0002-tcp-ws-register.patch
           git diff --stat
 
       - name: Install Rust

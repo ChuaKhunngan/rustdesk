@@ -47,7 +47,7 @@ let mut p = PunchHoleResponse {
 
 `handle_hole_sent` takes the new `is_udp: bool`. The UDP arm passes `true`, the TCP arm passes `false`.
 
-From a clean master:
+From a clean master, apply both patches in order:
 
 ```bash
 git clone https://github.com/rustdesk/rustdesk-server.git
@@ -55,8 +55,23 @@ cd rustdesk-server
 git checkout 691a45e851f68fd7144d5936990a7f7eab9278b4
 git apply --check /path/to/0001-forward-p2p-candidates.patch
 git apply /path/to/0001-forward-p2p-candidates.patch
+git apply --check /path/to/0002-tcp-ws-register.patch
+git apply /path/to/0002-tcp-ws-register.patch
 cargo build --release --bin hbbs
 ```
+
+## TCP and WebSocket registration
+
+`0002-tcp-ws-register.patch` applies on top of the patch above. It does not change UDP registration.
+
+Clients that cannot use UDP (`Use WebSocket`, or UDP disabled) connect to TCP 21116 or WebSocket 21118 and send `RegisterPk` on that socket. The stock server answers `NOT_SUPPORT` and closes. This patch:
+
+- answers `RegisterPeer` and `RegisterPk` on that connection and leaves it open
+- keeps the write half keyed by the peer address, and refreshes `last_reg_time` while the socket stays up
+- sends `PunchHole`, `FetchLocalAddr`, `RequestRelay`, and the other datagrams that would have gone to that address out the TCP/WebSocket socket instead
+- drops the peer offline when the socket closes
+
+An empty frame every 20 seconds is the heartbeat. The `RegisterPk` OK sets `keep_alive` to 60 seconds, which this client turns into a 90 second receive timeout. UDP peers are still reached only by UDP.
 
 Replace only the hbbs binary. Keep the unit, keys, database, and arguments. Confirm UDP 21116 is open, then restart hbbs. hbbr stays as it is.
 

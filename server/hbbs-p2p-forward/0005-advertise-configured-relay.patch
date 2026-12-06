@@ -1,0 +1,171 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index dcd39e7..754fdc8 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -127,6 +127,48 @@ fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRel
+     }
+ }
+ 
++fn relay_host(addr: &str) -> &str {
++    let addr = addr.trim();
++    if let Some(rest) = addr.strip_prefix('[') {
++        if let Some(end) = rest.find(']') {
++            return &rest[..end];
++        }
++    }
++    match addr.rsplit_once(':') {
++        Some((host, port))
++            if !host.is_empty()
++                && !port.is_empty()
++                && port.bytes().all(|b| b.is_ascii_digit()) =>
++        {
++            host
++        }
++        _ => addr,
++    }
++}
++
++/// `-r` is the relay every network can reach. A requester that derived
++/// `rendezvous_port + 1` on that same host (21117 when `-r` is 31117) is rewritten.
++/// A relay on a different host is left unchanged.
++fn prefer_configured_relay(configured: &str, supplied: &str) -> String {
++    let configured = configured.trim();
++    let supplied = supplied.trim();
++    if configured.is_empty() || supplied == configured {
++        return supplied.to_owned();
++    }
++    if supplied.is_empty() || relay_host(supplied).eq_ignore_ascii_case(relay_host(configured)) {
++        return configured.to_owned();
++    }
++    supplied.to_owned()
++}
++
++fn advertise_relay(configured: &str, supplied: &str) -> String {
++    let relay = prefer_configured_relay(configured, supplied);
++    if !supplied.trim().is_empty() && relay != supplied.trim() {
++        log::info!("p2p: relay {} -> {relay}", supplied.trim());
++    }
++    relay
++}
++
+ // An online query for about 5000 ids is the largest message a client sends here.
+ const DEFAULT_MAX_MESSAGE_KB: usize = 64;
+ // A knob that can be turned to unbounded is not a bound.
+@@ -599,6 +641,12 @@ impl RendezvousServer {
+                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                     rr.socket_addr = Default::default();
++                    if !rr.relay_server.is_empty() {
++                        rr.relay_server = advertise_relay(
++                            &self.get_relay_server(addr.ip(), addr_b.ip()),
++                            &rr.relay_server,
++                        );
++                    }
+                     let mut msg_out = RendezvousMessage::new();
+                     msg_out.set_relay_response(rr);
+                     if !self.deliver_tcp(&msg_out, addr_b).await {
+@@ -671,9 +719,14 @@ impl RendezvousServer {
+                         return false;
+                     }
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+-                        let mut msg_out = RendezvousMessage::new();
+-                        msg_out.set_request_relay(relay_request_for_peer(rf, addr));
+                         let peer_addr = peer.read().await.socket_addr;
++                        let mut forwarded = relay_request_for_peer(rf, addr);
++                        forwarded.relay_server = advertise_relay(
++                            &self.get_relay_server(addr.ip(), peer_addr.ip()),
++                            &forwarded.relay_server,
++                        );
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_request_relay(forwarded);
+                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                     }
+                     return true;
+@@ -700,6 +753,11 @@ impl RendezvousServer {
+                             rr.relay_server = self.inner.local_ip.clone();
+                         } else if rr.relay_server == self.inner.local_ip {
+                             rr.relay_server = self.get_relay_server(addr.ip(), addr_b.ip());
++                        } else {
++                            rr.relay_server = advertise_relay(
++                                &self.get_relay_server(addr.ip(), addr_b.ip()),
++                                &rr.relay_server,
++                            );
+                         }
+                     }
+                     msg_out.set_relay_response(rr);
+@@ -1096,7 +1154,10 @@ impl RendezvousServer {
+         let mut p = PunchHoleResponse {
+             socket_addr: AddrMangle::encode(addr).into(),
+             pk: self.get_pk(&phs.version, phs.id).await,
+-            relay_server: phs.relay_server.clone(),
++            relay_server: advertise_relay(
++                &self.get_relay_server(addr.ip(), addr_a.ip()),
++                &phs.relay_server,
++            ),
+             is_udp,
+             upnp_port: phs.upnp_port,
+             socket_addr_v6: phs.socket_addr_v6,
+@@ -1126,10 +1187,14 @@ impl RendezvousServer {
+             &addr
+         );
+         let mut msg_out = RendezvousMessage::new();
++        let relay_server = advertise_relay(
++            &self.get_relay_server(addr.ip(), addr_a.ip()),
++            &la.relay_server,
++        );
+         let mut p = PunchHoleResponse {
+             socket_addr: la.local_addr.clone(),
+             pk: self.get_pk(&la.version, la.id).await,
+-            relay_server: la.relay_server,
++            relay_server,
+             socket_addr_v6: la.socket_addr_v6,
+             ..Default::default()
+         };
+@@ -1209,7 +1274,8 @@ impl RendezvousServer {
+             let mut msg_out = RendezvousMessage::new();
+             let peer_is_lan = self.is_lan(peer_addr);
+             let is_lan = self.is_lan(addr);
+-            let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
++            let configured_relay = self.get_relay_server(addr.ip(), peer_addr.ip());
++            let mut relay_server = configured_relay.clone();
+             if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+                 if peer_is_lan {
+                     // https://github.com/rustdesk/rustdesk-server/issues/24
+@@ -1217,6 +1283,7 @@ impl RendezvousServer {
+                 }
+                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+             }
++            relay_server = advertise_relay(&configured_relay, &relay_server);
+             let same_intranet: bool = !ws
+                 && (peer_is_lan && is_lan || {
+                     match (peer_addr, addr) {
+@@ -1979,6 +2046,29 @@ mod tests {
+         assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
+     }
+ 
++    #[test]
++    fn same_host_relay_uses_the_configured_port() {
++        let configured = "82.108.73.185:31117";
++        assert_eq!(
++            prefer_configured_relay(configured, "82.108.73.185:21117"),
++            configured
++        );
++        assert_eq!(prefer_configured_relay(configured, ""), configured);
++        assert_eq!(prefer_configured_relay(configured, configured), configured);
++        assert_eq!(
++            prefer_configured_relay(configured, "relay.example:21117"),
++            "relay.example:21117"
++        );
++        assert_eq!(
++            prefer_configured_relay("", "82.108.73.185:21117"),
++            "82.108.73.185:21117"
++        );
++        assert_eq!(
++            prefer_configured_relay("[2001:db8::1]:31117", "[2001:db8::1]:21117"),
++            "[2001:db8::1]:31117"
++        );
++    }
++
+     #[test]
+     fn relay_uuid_validation() {
+         let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";

@@ -61,6 +61,8 @@ git apply --check /path/to/0003-forward-direct-candidates.patch
 git apply /path/to/0003-forward-direct-candidates.patch
 git apply --check /path/to/0004-tcp-sink-for-replies.patch
 git apply /path/to/0004-tcp-sink-for-replies.patch
+git apply --check /path/to/0005-advertise-configured-relay.patch
+git apply /path/to/0005-advertise-configured-relay.patch
 cargo build --release --bin hbbs
 ```
 
@@ -80,6 +82,8 @@ An empty frame every 20 seconds is the heartbeat. The `RegisterPk` OK sets `keep
 `0003-forward-direct-candidates.patch` copies protobuf field 20 from `PunchHoleRequest` onto `PunchHole` and from `PunchHoleSent` onto `PunchHoleResponse`, and puts the source IP in field 21 of `TestNatResponse`. Those numbers are not in the stock schema. Old clients ignore them. Without this patch a new client still punches; the LAN list and the egress IP are simply dropped.
 
 `0004-tcp-sink-for-replies.patch` keeps the write half of every TCP/WS connection until that connection closes and sends punch and relay replies on it. A missing sink is logged as `p2p: no TCP sink for …, not sending UDP`. Those replies are not written to the UDP socket, whose source port is 21116 and is blocked on the way back to a client that dialed 31116.
+
+`0005-advertise-configured-relay.patch` rewrites `relay_server` on forwarded `PunchHole`, `RequestRelay`, `RelayResponse`, and `PunchHoleResponse` to the `-r` address when the value is empty or names the same host. A client that registered on 21116 and derived relay 21117 is told to use `-r` (for example `82.108.73.185:31117`). A relay on a different host is left as sent. The LAN `local_ip` rewrite still applies when the peer is on the server LAN.
 
 Replace only the hbbs binary. Keep the unit, keys, database, and arguments. Confirm UDP 21116 is open, then restart hbbs. hbbr stays as it is.
 

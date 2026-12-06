@@ -1127,7 +1127,10 @@ impl Connection<'_> {
                 } => {
                     conn.input_pending = None;
                     match result {
-                        Ok(Ok(stream)) => conn.input_lane = Some(stream),
+                        Ok(Ok(stream)) => {
+                            log::info!("p2p: input priority channel active");
+                            conn.input_lane = Some(stream);
+                        }
                         Ok(Err(error)) => log::debug!("Direct input attachment failed: {error}"),
                         Err(error) => log::debug!("Direct input attachment task failed: {error}"),
                     }
@@ -1212,9 +1215,32 @@ impl Connection<'_> {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
+                    // A full send buffer used to stall this loop inside the video write, so
+                    // mouse and key bytes already on the socket waited behind the frame.
+                    // Drop the frame instead and go back to reading input.
+                    match hbb_common::tokio::time::timeout(
+                        std::time::Duration::from_millis(25),
+                        conn.stream.send(&value as &Message),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        Err(_) => {
+                            if conn.video_ack_required {
+                                if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                    video_service::notify_video_frame_fetched(
+                                        vf.display as usize,
+                                        id,
+                                        Some(instant.into()),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {

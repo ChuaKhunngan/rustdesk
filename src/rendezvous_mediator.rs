@@ -695,8 +695,10 @@ impl RendezvousMediator {
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
         log::info!("start rendezvous mediator of {}", host);
         crate::direct_p2p::warm_gateway();
+        let explicit = crate::rendezvous_ports::has_explicit_port(&host);
+        let host = crate::rendezvous_ports::resolve_one(host).await;
         //If the investment agent type is http or https, then tcp forwarding is enabled.
-        if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
+        let res = if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
             || Config::is_proxy()
             || use_ws()
             || crate::is_udp_disabled()
@@ -704,7 +706,11 @@ impl RendezvousMediator {
             Self::start_tcp(server, host).await
         } else {
             Self::start_udp(server, host).await
+        };
+        if res.is_err() && !explicit {
+            crate::rendezvous_ports::invalidate();
         }
+        res
     }
 
     async fn handle_request_relay(&self, rr: RequestRelay, server: ServerPtr) -> ResultType<()> {
@@ -1094,6 +1100,8 @@ impl RendezvousMediator {
     }
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
+        let peer_targets =
+            crate::direct_p2p::decode_direct(&crate::direct_p2p::read_direct_blob(&ph)).targets();
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (peer_addr, Instant::now());
@@ -1210,6 +1218,7 @@ impl RendezvousMediator {
                 slot_udp,
                 udp_hint,
                 peer_upnp,
+                peer_targets,
             )
             .await?;
             return Ok(());
@@ -1270,6 +1279,7 @@ impl RendezvousMediator {
         slot: Option<PunchSlot>,
         peer_hint: crate::direct_p2p::PortHint,
         peer_upnp: u16,
+        peer_targets: Vec<SocketAddr>,
     ) -> ResultType<()> {
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
         let won = Arc::new(AtomicBool::new(false));
@@ -1299,6 +1309,16 @@ impl RendezvousMediator {
                 log::info!("p2p: no UPnP/NAT-PMP/PCP mapping for {local}");
             }
         }
+        if let Ok(local) = socket.local_addr() {
+            let info = crate::direct_p2p::our_direct_info(local.port());
+            if info.hard {
+                log::info!("p2p: egress IP varies");
+            }
+            crate::direct_p2p::write_direct_blob(
+                &mut msg_punch,
+                &crate::direct_p2p::encode_direct(&info),
+            );
+        }
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let data = msg_out.write_to_bytes()?;
@@ -1326,7 +1346,8 @@ impl RendezvousMediator {
         });
         // The home-router side sprays. A symmetric peer (the phone hotspot) sends
         // to one port of ours; we have to cover the port their NAT actually used.
-        let plan = crate::direct_p2p::PunchPlan::v4(peer_addr, peer_upnp, peer_hint, true);
+        let plan = crate::direct_p2p::PunchPlan::v4(peer_addr, peer_upnp, peer_hint, true)
+            .with_peer_targets(peer_targets);
         log::info!(
             "p2p: spraying UDP toward {} exact={} predicted={} peer_class={:?}",
             peer_addr,
@@ -1457,7 +1478,7 @@ impl RendezvousMediator {
         if relay_server.is_empty() {
             relay_server = crate::increase_port(&self.host, 1);
         }
-        relay_server
+        crate::rendezvous_ports::align_relay(&relay_server, &self.host)
     }
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
@@ -2070,6 +2091,7 @@ mod tests {
                 None,
                 crate::direct_p2p::PortHint::default(),
                 0,
+                Vec::new(),
             )
             .await
             .expect("declined is not an error, and not a listen");

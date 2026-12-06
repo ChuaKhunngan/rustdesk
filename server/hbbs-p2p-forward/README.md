@@ -57,6 +57,8 @@ git apply --check /path/to/0001-forward-p2p-candidates.patch
 git apply /path/to/0001-forward-p2p-candidates.patch
 git apply --check /path/to/0002-tcp-ws-register.patch
 git apply /path/to/0002-tcp-ws-register.patch
+git apply --check /path/to/0003-forward-direct-candidates.patch
+git apply /path/to/0003-forward-direct-candidates.patch
 cargo build --release --bin hbbs
 ```
 
@@ -72,6 +74,8 @@ Clients that cannot use UDP (`Use WebSocket`, or UDP disabled) connect to TCP 21
 - drops the peer offline when the socket closes
 
 An empty frame every 20 seconds is the heartbeat. The `RegisterPk` OK sets `keep_alive` to 60 seconds, which this client turns into a 90 second receive timeout. UDP peers are still reached only by UDP.
+
+`0003-forward-direct-candidates.patch` copies protobuf field 20 from `PunchHoleRequest` onto `PunchHole` and from `PunchHoleSent` onto `PunchHoleResponse`, and puts the source IP in field 21 of `TestNatResponse`. Those numbers are not in the stock schema. Old clients ignore them. Without this patch a new client still punches; the LAN list and the egress IP are simply dropped.
 
 Replace only the hbbs binary. Keep the unit, keys, database, and arguments. Confirm UDP 21116 is open, then restart hbbs. hbbr stays as it is.
 

@@ -1,0 +1,103 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index cb1ee14..a2c5a29 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -62,6 +62,38 @@ type RelayServers = Vec<String>;
+ const CHECK_RELAY_TIMEOUT: u64 = 3_000;
+ static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+ const MAX_RELAY_UUID_LEN: usize = 128;
++const DIRECT_FIELD: u32 = 20;
++const EGRESS_FIELD: u32 = 21;
++
++fn take_unknown_len(from: &impl hbb_common::protobuf::Message, field: u32) -> Option<Vec<u8>> {
++    match from.special_fields().unknown_fields().get(field) {
++        Some(hbb_common::protobuf::UnknownValueRef::LengthDelimited(bytes)) => {
++            Some(bytes.to_vec())
++        }
++        _ => None,
++    }
++}
++
++fn put_unknown_len(
++    to: &mut impl hbb_common::protobuf::Message,
++    field: u32,
++    bytes: Option<Vec<u8>>,
++) {
++    if let Some(bytes) = bytes {
++        to.mut_special_fields()
++            .mut_unknown_fields()
++            .add_length_delimited(field, bytes);
++    }
++}
++
++fn set_unknown_str(msg: &mut impl hbb_common::protobuf::Message, field: u32, value: &str) {
++    if value.is_empty() {
++        return;
++    }
++    msg.mut_special_fields()
++        .mut_unknown_fields()
++        .add_length_delimited(field, value.as_bytes().to_vec());
++}
+ 
+ // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
+ fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
+@@ -558,6 +590,7 @@ impl RendezvousServer {
+                         cu.rendezvous_servers = (*self.rendezvous_servers).clone();
+                         res.cu = MessageField::from_option(Some(cu));
+                     }
++                    set_unknown_str(&mut res, EGRESS_FIELD, &addr.ip().to_string());
+                     msg_out.set_test_nat_response(res);
+                     socket.send(&msg_out, addr).await?;
+                 }
+@@ -687,6 +720,7 @@ impl RendezvousServer {
+                         cu.rendezvous_servers = (*self.rendezvous_servers).clone();
+                         res.cu = MessageField::from_option(Some(cu));
+                     }
++                    set_unknown_str(&mut res, EGRESS_FIELD, &addr.ip().to_string());
+                     msg_out.set_test_nat_response(res);
+                     Self::send_to_sink(sink, msg_out).await;
+                 }
+@@ -1043,6 +1077,7 @@ impl RendezvousServer {
+         socket: Option<&'a mut FramedSocket>,
+         is_udp: bool,
+     ) -> ResultType<()> {
++        let direct = take_unknown_len(&phs, DIRECT_FIELD);
+         // punch hole sent from B, tell A that B is ready to be connected
+         let addr_a = AddrMangle::decode(&phs.socket_addr);
+         log::debug!(
+@@ -1064,6 +1099,7 @@ impl RendezvousServer {
+         if let Ok(t) = phs.nat_type.enum_value() {
+             p.set_nat_type(t);
+         }
++        put_unknown_len(&mut p, DIRECT_FIELD, direct);
+         msg_out.set_punch_hole_response(p);
+         if let Some(socket) = socket {
+             socket.send(&msg_out, addr_a).await?;
+@@ -1115,6 +1151,7 @@ impl RendezvousServer {
+         ws: bool,
+     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+         let mut ph = ph;
++        let direct = take_unknown_len(&ph, DIRECT_FIELD);
+         if !key.is_empty() && ph.licence_key != key {
+             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+             let mut msg_out = RendezvousMessage::new();
+@@ -1192,7 +1229,7 @@ impl RendezvousServer {
+                     peer_addr,
+                     addr
+                 );
+-                msg_out.set_punch_hole(PunchHole {
++                let mut hole = PunchHole {
+                     socket_addr,
+                     nat_type: ph.nat_type,
+                     relay_server,
+@@ -1201,7 +1238,9 @@ impl RendezvousServer {
+                     upnp_port: ph.upnp_port,
+                     socket_addr_v6: ph.socket_addr_v6,
+                     ..Default::default()
+-                });
++                };
++                put_unknown_len(&mut hole, DIRECT_FIELD, direct);
++                msg_out.set_punch_hole(hole);
+             }
+             Ok((msg_out, Some(peer_addr)))
+         } else {

@@ -25,6 +25,43 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+
+fn is_mouse_move(data: &Data) -> bool {
+    let Data::Message(msg) = data else {
+        return false;
+    };
+    let Some(message::Union::MouseEvent(ev)) = &msg.union else {
+        return false;
+    };
+    let kind = ev.mask & 0x7;
+    kind == crate::common::input::MOUSE_TYPE_MOVE
+        || kind == crate::common::input::MOUSE_TYPE_MOVE_RELATIVE
+}
+
+/// Keep the latest mouse move and every click or key. Moves are coalesced so a
+/// burst cannot sit in front of a click, and a click is never dropped.
+fn coalesce_mouse_moves(first: Data, rx: &mut mpsc::UnboundedReceiver<Data>) -> Vec<Data> {
+    let mut batch = vec![first];
+    while let Ok(next) = rx.try_recv() {
+        batch.push(next);
+    }
+    let mut out = Vec::with_capacity(batch.len());
+    let mut pending_move = None;
+    for item in batch {
+        if is_mouse_move(&item) {
+            pending_move = Some(item);
+        } else {
+            if let Some(mv) = pending_move.take() {
+                out.push(mv);
+            }
+            out.push(item);
+        }
+    }
+    if let Some(mv) = pending_move {
+        out.push(mv);
+    }
+    out
+}
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -290,6 +327,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
                 let mut input_lane: Option<Stream> = None;
+                if conn_type == ConnType::DEFAULT_CONN {
+                    log::info!("p2p: input priority channel active");
+                }
 
                 loop {
                     tokio::select! {
@@ -319,7 +359,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             &login.direct_input_key,
                                                         ) {
                                                             match crate::kcp_input_lane::open(kcp.sibling(), key, true).await {
-                                                                Ok(stream) => input_lane = Some(stream),
+                                                                Ok(stream) => {
+                                                                    log::info!("p2p: input priority channel active");
+                                                                    input_lane = Some(stream);
+                                                                }
                                                                 Err(error) => {
                                                                     log::debug!("Direct input attachment failed: {error}");
                                                                 }
@@ -347,16 +390,25 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if let (Data::Message(msg), Some(lane)) = (&d, input_lane.as_mut()) {
-                                    if crate::kcp_input_lane::is_input(msg) {
-                                        if let Err(error) = lane.send(msg).await {
-                                            self.handler.on_establish_connection_error(error.to_string());
-                                            break;
+                                let batch = coalesce_mouse_moves(d, &mut self.receiver);
+                                let mut stop = false;
+                                for d in batch {
+                                    if let (Data::Message(msg), Some(lane)) = (&d, input_lane.as_mut()) {
+                                        if crate::kcp_input_lane::is_input(msg) {
+                                            if let Err(error) = lane.send(msg).await {
+                                                self.handler.on_establish_connection_error(error.to_string());
+                                                stop = true;
+                                                break;
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                    }
+                                    if !self.handle_msg_from_ui(d, &mut peer).await {
+                                        stop = true;
+                                        break;
                                     }
                                 }
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                if stop {
                                     break;
                                 }
                             }

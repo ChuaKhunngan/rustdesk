@@ -13,7 +13,11 @@ Search the log for `p2p:`. The line that says `path won:` or `won` is the one th
 | `p2p: won IPv6 UDP` / `p2p: won IPv6 TCP` | Both peers had a global IPv6 address and it connected. This is tried in parallel with IPv4, not after it. |
 | `p2p: won UPnP` / `p2p: nat-pmp mapped` / `p2p: pcp mapped` / `p2p: upnp mapped` | The controlled side's router published a public UDP port (and, when it accepted it, TCP on the same port). The other side connected to that port. |
 | `p2p: won predicted from …` | The working source port was not the one hbbs observed. The cone side's spray hit the symmetric side's real mapping. |
+| `p2p: won LAN` | A private or unique-local address connected. Tried for 400ms before the public punch. |
 | `p2p: won UDP` | Ordinary UDP punch: the observed port was the right one (cone or restricted-cone NAT). |
+| `p2p: rendezvous port <p> selected` | The ID server had no port. `<p>` is the group that answered (`21116` or `31116` unless `rendezvous-port-candidates` overrides it). |
+| `p2p: egress IP varies` | NAT tests saw more than one public IP. This side does not spray extra public ports. |
+| `p2p: input priority channel active` | Mouse, keyboard, and touch are sent ahead of video. A second KCP channel is used when both peers support it. |
 | `p2p: won TCP` / `p2p: won UPnP TCP` | TCP connected, either the usual simultaneous-open punch or a connect to the mapped port. |
 | `p2p: path won: relay` | Direct attempts missed. Relay was started 1.5s into the direct attempt so the handshake overlaps the end of the punch instead of starting after a 20s TCP timeout. |
 | `p2p: direct attempts failed` | Every direct leg failed. The next line says whether relay then ran. |
@@ -75,6 +79,26 @@ Set `enable-ipv6-punch` to `N` to turn IPv6 off again. Leave it empty to keep th
 ## Server
 
 Deploy the patch described in `server/hbbs-p2p-forward/README.md`. It is optional for the spray (that only needs the `udp_port` field this deployment already forwards) and required for IPv6 and for the UPnP port when the router's outbound source port is not the mapped port.
+
+## Same office, different public IPs
+
+hbbs only sends `FetchLocalAddr` when both peers show the same public IP. A firewall that load-balances each flow onto a different egress address makes that check fail, and the port hbbs observed belongs to the flow toward hbbs, not toward the peer.
+
+Each side now puts its LAN sockets (private IPv4 and unique-local IPv6, plus the local UDP port) and, once two NAT tests disagree, a short list of recent egress addresses into an extra protobuf field (`20`) on `PunchHoleRequest` / `PunchHole` / `PunchHoleSent` / `PunchHoleResponse`. Old clients ignore the field. hbbs built before `0003-forward-direct-candidates.patch` drops it; the punch then behaves as before. With that patch deployed, the punch tries the LAN addresses for 400ms before the public targets, in the same 3 second budget, and the relay still starts at 1.5s. A LAN win logs `p2p: won LAN`. Unreachable LAN addresses time out inside that punch; they do not add a separate wait.
+
+If the NAT tests report more than one public IP, the log says `p2p: egress IP varies` and this side stops spraying extra public ports (each new destination would only mint another mapping). The other side still aims at the advertised port, the UPnP port, and IPv6. When both sides vary, those public probes miss and the relay at 1.5s is the path that completes.
+
+## Rendezvous port groups
+
+If the ID server is set without a port, the client probes `21116` and `31116` together (UDP `TestNat` and a TCP connect) and uses the first that answers. NAT-test is that port minus 1, the relay is plus 1, and WebSocket is plus 2. The choice is cached for the current default gateway and dropped if registration then fails. An ID server that already contains a port is used as typed. The list is `RENDEZVOUS_PORT_CANDIDATES` in `src/rendezvous_ports.rs`; set the option `rendezvous-port-candidates` to a comma-separated list to override it.
+
+When hbbs hands back a relay on the same host, the client rewrites the relay port to the group it actually reached, so a network that blocks `21117` still uses `31117`. The log line is `p2p: rendezvous port <p> selected`.
+
+A third group is worth adding on the VPS only if some network blocks both `21116` and `31116`. `3478` (and `3477`–`3481` around it) is the useful one: outbound UDP `3478` was confirmed open from the office. Point iptables `REDIRECT` of that range at `21115`–`21119`. The client will not probe it until `rendezvous-port-candidates` includes `3478`.
+
+## Input ahead of video
+
+Direct UDP sessions open a second KCP conversation for mouse, keyboard, and touch when both builds were compiled with `direct-input-lane` (this branch's desktop workflow does). The controlled side sends `direct_input_key` in the login response; a peer that omits it keeps input on the main stream. Either way the controller drains queued mouse moves down to the latest one and never drops a click or a key, and the controlled side gives a video frame 25ms to enter the socket buffer and then drops that frame so reading input is not stuck behind it. The log line `p2p: input priority channel active` means this scheduling is on.
 
 ## Not verified here
 

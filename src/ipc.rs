@@ -1004,9 +1004,15 @@ async fn handle(data: Data, stream: &mut Connection) {
                 } else if name == "salt" {
                     value = Some(Config::get_salt());
                 } else if name == "rendezvous_server" {
+                    let primary = crate::rendezvous_ports::resolve_one(
+                        Config::get_rendezvous_servers()
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(Config::get_rendezvous_server),
+                    )
+                    .await;
                     value = Some(format!(
-                        "{},{}",
-                        Config::get_rendezvous_server(),
+                        "{primary},{}",
                         Config::get_rendezvous_servers().join(",")
                     ));
                 } else if name == "rendezvous_servers" {

@@ -747,7 +747,13 @@ pub fn test_nat_type() {
 async fn test_nat_type_() -> ResultType<bool> {
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
-    let server1 = Config::get_rendezvous_server();
+    let server1 = crate::rendezvous_ports::resolve_one(
+        Config::get_rendezvous_servers()
+            .into_iter()
+            .next()
+            .unwrap_or_else(Config::get_rendezvous_server),
+    )
+    .await;
     let server2 = crate::increase_port(&server1, -1);
     let mut msg_out = RendezvousMessage::new();
     let serial = Config::get_serial();
@@ -774,6 +780,7 @@ async fn test_nat_type_() -> ResultType<bool> {
         if let Some(msg_in) = get_next_nonkeyexchange_msg(&mut socket, None).await {
             if let Some(rendezvous_message::Union::TestNatResponse(tnr)) = msg_in.union {
                 log::debug!("Got nat response from {}: port={}", server, tnr.port);
+                crate::direct_p2p::note_egress_from_nat(&tnr);
                 if i == 0 {
                     port1 = tnr.port;
                 } else {

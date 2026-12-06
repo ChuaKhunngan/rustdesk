@@ -47,12 +47,20 @@ jobs:
           git apply ../server/hbbs-p2p-forward/0001-forward-p2p-candidates.patch
           git apply --check ../server/hbbs-p2p-forward/0002-tcp-ws-register.patch
           git apply ../server/hbbs-p2p-forward/0002-tcp-ws-register.patch
+          git apply --check ../server/hbbs-p2p-forward/0003-forward-direct-candidates.patch
+          git apply ../server/hbbs-p2p-forward/0003-forward-direct-candidates.patch
           git diff --stat
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: rustdesk-server
+          cache-on-failure: true
 
       - name: Install cross
         run: |

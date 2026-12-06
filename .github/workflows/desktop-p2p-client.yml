@@ -9,6 +9,9 @@ on:
   push:
     branches:
       - direct-transport-p2p
+    paths-ignore:
+      - "server/**"
+      - ".github/workflows/hbbs-p2p-build.yml"
 
 concurrency:
   group: p2p-desktop-client-${{ github.ref }}

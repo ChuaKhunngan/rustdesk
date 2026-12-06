@@ -10,7 +10,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Mutex, Once},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hbb_common::{
@@ -30,6 +30,13 @@ pub const MAX_SPRAY_PORTS: usize = 16;
 const UNKNOWN_SPRAY_SPAN: u16 = 12;
 const MAP_LEASE_SECS: u32 = 7200;
 const MAP_DESC: &str = "RustDesk";
+/// LAN probes go out alone before the public punch, so a same-office path can win
+/// without waiting on a NAT mapping that belongs to a different egress flow.
+pub const LAN_HEAD_START: Duration = Duration::from_millis(400);
+/// Unknown protobuf field carried inside punch messages. Old peers ignore it.
+/// Deployed hbbs drops it until the 0003 patch copies it through.
+pub const DIRECT_FIELD: u32 = 20;
+pub const EGRESS_FIELD: u32 = 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingClass {
@@ -172,6 +179,37 @@ pub fn spray_ports(advertised: u16, upnp: u16, hint: PortHint) -> Vec<u16> {
     out
 }
 
+fn win_path(plan: &PunchPlan, from: SocketAddr) -> &'static str {
+    if plan.lan.iter().any(|addr| addr.ip() == from.ip()) {
+        "LAN"
+    } else {
+        path_name(from.port(), plan.advertised_port, plan.upnp_port)
+    }
+}
+
+fn accepts_from(plan: &PunchPlan, from: SocketAddr) -> bool {
+    let ip = from.ip();
+    plan.lan
+        .iter()
+        .chain(plan.exact.iter())
+        .chain(plan.predicted.iter())
+        .any(|addr| addr.ip() == ip)
+}
+
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+                && (ip.is_private() || ip.is_link_local())
+        }
+        // Unique-local (fc00::/7). Link-local needs a zone id and is not dialable from here.
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 pub fn path_name(peer_port: u16, advertised: u16, upnp: u16) -> &'static str {
     if upnp > 0 && peer_port == upnp {
         "UPnP"
@@ -186,6 +224,8 @@ pub fn path_name(peer_port: u16, advertised: u16, upnp: u16) -> &'static str {
 pub struct PunchPlan {
     pub exact: Vec<SocketAddr>,
     pub predicted: Vec<SocketAddr>,
+    /// LAN sockets tried for the first 400ms, then together with the public targets.
+    pub lan: Vec<SocketAddr>,
     pub advertised_port: u16,
     pub upnp_port: u16,
 }
@@ -224,11 +264,192 @@ impl PunchPlan {
         Self {
             exact,
             predicted,
+            lan: Vec::new(),
             advertised_port: advertised,
             upnp_port: upnp,
         }
     }
+
+    /// LAN addresses are probed immediately. Other extra sockets (recent egress
+    /// observations) join the public exact set and wait out the LAN head start.
+    pub fn with_peer_targets(mut self, extra: Vec<SocketAddr>) -> Self {
+        for addr in extra {
+            if addr.port() == 0 {
+                continue;
+            }
+            if is_lan_ip(addr.ip()) {
+                if !self.lan.iter().any(|have| have == &addr) {
+                    self.lan.push(addr);
+                }
+            } else if !self.exact.iter().any(|have| have == &addr) {
+                self.exact.push(addr);
+            }
+        }
+        self
+    }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectInfo {
+    pub lan: Vec<SocketAddr>,
+    pub egress: Vec<SocketAddr>,
+    pub hard: bool,
+}
+
+impl DirectInfo {
+    pub fn targets(&self) -> Vec<SocketAddr> {
+        self.lan
+            .iter()
+            .chain(self.egress.iter())
+            .copied()
+            .collect()
+    }
+}
+
+pub fn encode_direct(info: &DirectInfo) -> String {
+    if info.lan.is_empty() && info.egress.is_empty() && !info.hard {
+        return String::new();
+    }
+    let join = |addrs: &[SocketAddr]| {
+        addrs
+            .iter()
+            .take(8)
+            .map(|addr| addr.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{}|{}|{}",
+        join(&info.lan),
+        join(&info.egress),
+        if info.hard { "h" } else { "" }
+    )
+}
+
+pub fn decode_direct(blob: &str) -> DirectInfo {
+    if blob.is_empty() {
+        return DirectInfo::default();
+    }
+    let mut parts = blob.splitn(3, '|');
+    DirectInfo {
+        lan: parse_addrs(parts.next().unwrap_or("")),
+        egress: parse_addrs(parts.next().unwrap_or("")),
+        hard: parts.next().unwrap_or("").contains('h'),
+    }
+}
+
+fn parse_addrs(text: &str) -> Vec<SocketAddr> {
+    text.split(',')
+        .filter(|item| !item.is_empty())
+        .filter_map(|item| item.parse().ok())
+        .collect()
+}
+
+pub fn write_direct_blob(msg: &mut impl hbb_common::protobuf::Message, blob: &str) {
+    if blob.is_empty() {
+        return;
+    }
+    msg.mut_special_fields()
+        .mut_unknown_fields()
+        .add_length_delimited(DIRECT_FIELD, blob.as_bytes().to_vec());
+}
+
+pub fn read_direct_blob(msg: &impl hbb_common::protobuf::Message) -> String {
+    match msg.special_fields().unknown_fields().get(DIRECT_FIELD) {
+        Some(hbb_common::protobuf::UnknownValueRef::LengthDelimited(bytes)) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn note_egress_from_nat(msg: &TestNatResponse) {
+    let Some(hbb_common::protobuf::UnknownValueRef::LengthDelimited(bytes)) =
+        msg.special_fields().unknown_fields().get(EGRESS_FIELD)
+    else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(ip) = text.parse::<IpAddr>() else {
+        return;
+    };
+    note_egress(ip, msg.port as u16);
+}
+
+pub fn note_egress(ip: IpAddr, port: u16) {
+    if port == 0 || ip.is_unspecified() || ip.is_loopback() {
+        return;
+    }
+    let mut samples = EGRESS.lock().unwrap();
+    if let Some(existing) = samples.iter_mut().find(|sample| sample.ip == ip) {
+        existing.port = port;
+        return;
+    }
+    samples.push(EgressSample { ip, port });
+    if samples.len() > 4 {
+        samples.remove(0);
+    }
+}
+
+pub fn egress_varies() -> bool {
+    let samples = EGRESS.lock().unwrap();
+    let mut ips = samples.iter().map(|sample| sample.ip);
+    let Some(first) = ips.next() else {
+        return false;
+    };
+    ips.any(|ip| ip != first)
+}
+
+pub fn our_direct_info(udp_port: u16) -> DirectInfo {
+    let hard = egress_varies();
+    DirectInfo {
+        lan: local_lan_sockets(udp_port),
+        egress: if hard {
+            EGRESS
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .take(3)
+                .map(|sample| SocketAddr::new(sample.ip, sample.port))
+                .collect()
+        } else {
+            Vec::new()
+        },
+        hard,
+    }
+}
+
+fn local_lan_sockets(udp_port: u16) -> Vec<SocketAddr> {
+    if udp_port == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "ios"))]
+    for interface in default_net::get_interfaces() {
+        for ipv4 in &interface.ipv4 {
+            if is_lan_ip(IpAddr::V4(ipv4.addr)) {
+                out.push(SocketAddr::new(IpAddr::V4(ipv4.addr), udp_port));
+            }
+        }
+        for ipv6 in &interface.ipv6 {
+            if is_lan_ip(IpAddr::V6(ipv6.addr)) {
+                out.push(SocketAddr::new(IpAddr::V6(ipv6.addr), udp_port));
+            }
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+struct EgressSample {
+    ip: IpAddr,
+    port: u16,
+}
+
+static EGRESS: Mutex<Vec<EgressSample>> = Mutex::new(Vec::new());
 
 pub struct PunchWin {
     pub peer: SocketAddr,
@@ -247,8 +468,18 @@ pub async fn punch_candidates(
     use crate::common::{punch_packet, punch_tid, PUNCH_ACK, PUNCH_PACKET_LEN, PUNCH_PROBE};
     use hbb_common::tokio::time::Instant;
 
-    if plan.exact.is_empty() && plan.predicted.is_empty() {
+    if plan.exact.is_empty() && plan.predicted.is_empty() && plan.lan.is_empty() {
         bail!("p2p: no UDP punch destination");
+    }
+    if !plan.lan.is_empty() {
+        log::info!(
+            "p2p: trying LAN {}",
+            plan.lan
+                .iter()
+                .map(|addr| addr.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
     let probe = punch_packet(&PUNCH_PROBE, tid);
@@ -269,20 +500,20 @@ pub async fn punch_candidates(
     let mut probes_sent = 0u32;
     let mut probes_seen = 0u32;
     let mut acked = false;
-    let peer_ip = plan
-        .exact
-        .first()
-        .or(plan.predicted.first())
-        .map(|a| a.ip());
 
     loop {
         let now = Instant::now();
-        let port_count = plan.exact.len() + plan.predicted.len();
+        let port_count = plan.lan.len() + plan.exact.len() + plan.predicted.len();
         if now.duration_since(started) >= deadline {
             bail!(
                 "p2p: UDP punch is timed out, {probes_sent} probes sent across {port_count} ports, {probes_seen} probes received, acked: {acked}"
             );
         }
+        let head = if plan.lan.is_empty() {
+            Duration::ZERO
+        } else {
+            LAN_HEAD_START
+        };
         tokio::select! {
             _ = tokio::time::sleep_until(started + deadline) => {
                 bail!(
@@ -290,8 +521,15 @@ pub async fn punch_candidates(
                 );
             }
             _ = tokio::time::sleep_until(next_probe) => {
-                let spray = started.elapsed() >= phase1;
-                for dest in plan.exact.iter().chain(plan.predicted.iter().filter(|_| spray)) {
+                let elapsed = started.elapsed();
+                let public_ok = elapsed >= head;
+                let spray = elapsed >= head + phase1;
+                for dest in plan
+                    .lan
+                    .iter()
+                    .chain(plan.exact.iter().filter(|_| public_ok))
+                    .chain(plan.predicted.iter().filter(|_| spray))
+                {
                     if socket.send_to(&probe, *dest).await.is_ok() {
                         probes_sent += 1;
                     }
@@ -305,14 +543,14 @@ pub async fn punch_candidates(
                     hbb_common::sleep(0.01).await;
                 }
                 Ok((n, from)) => {
-                    if peer_ip.map(|ip| from.ip() != ip).unwrap_or(false) {
+                    if !accepts_from(&plan, from) {
                         continue;
                     }
                     let ack = punch_tid(&data[..n], &PUNCH_ACK);
                     if ack == Some(tid) {
                         if !listen {
                             return Ok(PunchWin {
-                                path: path_name(from.port(), plan.advertised_port, plan.upnp_port),
+                                path: win_path(&plan, from),
                                 peer: from,
                                 init: None,
                                 probes_sent,
@@ -330,7 +568,7 @@ pub async fn punch_candidates(
                             continue;
                         }
                         return Ok(PunchWin {
-                            path: path_name(from.port(), plan.advertised_port, plan.upnp_port),
+                            path: win_path(&plan, from),
                             peer: from,
                             init: Some(bytes::BytesMut::from(&data[..n])),
                             probes_sent,
@@ -940,5 +1178,23 @@ mod tests {
         assert_eq!(req[36], 17);
         assert_eq!(u16::from_be_bytes([req[40], req[41]]), 5000);
         assert_eq!(u16::from_be_bytes([req[42], req[43]]), 5000);
+    }
+
+    #[test]
+    fn lan_blob_roundtrip_and_private_addresses_are_lan() {
+        let info = DirectInfo {
+            lan: vec![SocketAddr::from(([192, 168, 0, 5], 40000))],
+            egress: vec![SocketAddr::from(([182, 93, 37, 138], 42547))],
+            hard: true,
+        };
+        let back = decode_direct(&encode_direct(&info));
+        assert_eq!(back, info);
+        assert!(decode_direct("").targets().is_empty());
+        assert!(is_lan_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!is_lan_ip(IpAddr::V4(Ipv4Addr::new(182, 93, 37, 138))));
+        let plan = PunchPlan::v4(SocketAddr::from(([1, 2, 3, 4], 9)), 0, PortHint::plain(9), false)
+            .with_peer_targets(info.targets());
+        assert_eq!(plan.lan, info.lan);
+        assert!(plan.exact.iter().any(|addr| addr.ip().to_string() == "182.93.37.138"));
     }
 }

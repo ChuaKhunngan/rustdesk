@@ -855,6 +855,7 @@ impl Client {
         let mut peer_upnp_port: u16 = 0;
         let my_nat_type = crate::get_nat_type(100).await;
         let mut is_local = false;
+        let mut peer_targets = Vec::new();
         let mut feedback = 0;
         use hbb_common::protobuf::Enum;
         let nat_type = if interface.is_force_relay() {
@@ -975,7 +976,7 @@ impl Client {
         } else {
             transports.join("+")
         };
-        msg_out.set_punch_hole_request(PunchHoleRequest {
+        let mut punch_request = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
@@ -992,7 +993,23 @@ impl Client {
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
             ..Default::default()
-        });
+        };
+        let lan_port = udp
+            .0
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+            .map(|addr| addr.port())
+            .unwrap_or(0);
+        let info = crate::direct_p2p::our_direct_info(lan_port);
+        if info.hard {
+            log::info!("p2p: egress IP varies");
+            local_symmetric = true;
+        }
+        crate::direct_p2p::write_direct_blob(
+            &mut punch_request,
+            &crate::direct_p2p::encode_direct(&info),
+        );
+        msg_out.set_punch_hole_request(punch_request);
         let webrtc_session_key = webrtc_offerer
             .as_ref()
             .and_then(|guard| guard.stream())
@@ -1046,12 +1063,18 @@ impl Client {
                                 _ => bail!("other punch hole failure"),
                             }
                         } else {
+                            peer_targets = crate::direct_p2p::decode_direct(
+                                &crate::direct_p2p::read_direct_blob(&ph),
+                            )
+                            .targets();
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             peer_upnp_port = crate::direct_p2p::unpack_port_hint(ph.upnp_port).port;
+                            relay_server =
+                                crate::rendezvous_ports::align_relay(&relay_server, &rendezvous_server);
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             // Leave the NAT-test socket unconnected. Connecting it would pin
@@ -1151,11 +1174,14 @@ impl Client {
                         // Keep relay_server for a WebRTC secure-failure fallback: request_relay
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
-                        let relay_server_rr = rr.relay_server.clone();
+                        let relay_server_rr = crate::rendezvous_ports::align_relay(
+                            &rr.relay_server,
+                            &rendezvous_server,
+                        );
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
-                            rr.relay_server,
+                            relay_server_rr.clone(),
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
@@ -1417,6 +1443,7 @@ impl Client {
                 allow_relay,
                 peer_upnp_port,
                 local_symmetric,
+                peer_targets,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1532,6 +1559,7 @@ impl Client {
         allow_relay: bool,
         peer_upnp_port: u16,
         local_symmetric: bool,
+        peer_targets: Vec<SocketAddr>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1622,6 +1650,12 @@ impl Client {
                 );
             }
         }
+        if !peer_targets.is_empty() {
+            log::info!(
+                "p2p: {} peer LAN/egress candidates",
+                peer_targets.len()
+            );
+        }
         if let Some(udp_socket_nat) = udp_socket_nat {
             // Plain hint: the controlled peer did not send its own allocation step.
             // Unknown sprays a short window past the observed port; a locally
@@ -1632,7 +1666,8 @@ impl Client {
                 peer_upnp_port,
                 crate::direct_p2p::PortHint::plain(peer.port()),
                 !local_symmetric,
-            );
+            )
+            .with_peer_targets(peer_targets);
             log::info!(
                 "p2p: UDP punch to {peer} upnp={peer_upnp_port} exact={} predicted={} local_symmetric={local_symmetric}",
                 plan.exact.len(),
@@ -5775,6 +5810,7 @@ async fn test_udp_uat(
                         match RendezvousMessage::parse_from_bytes(&buf[0..n]) {
                             Ok(msg_in) => {
                                 if let Some(rendezvous_message::Union::TestNatResponse(response)) = msg_in.union {
+                                    crate::direct_p2p::note_egress_from_nat(&response);
                                     *udp_port.lock().unwrap() = response.port as u16;
                                     break;
                                 }

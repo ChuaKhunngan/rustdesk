@@ -1,0 +1,101 @@
+name: Build patched hbbs
+
+# Static musl hbbs for the Debian 11 VPS. Artifact only: no tags, no releases.
+# contents stays read-only. actions: write is required to store the artifact
+# and cannot publish a release.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - direct-transport-p2p
+    paths:
+      - server/hbbs-p2p-forward/**
+      - .github/workflows/hbbs-p2p-build.yml
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: hbbs-p2p-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: hbbs musl
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout rustdesk-server
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk-server
+          ref: 691a45e851f68fd7144d5936990a7f7eab9278b4
+          submodules: recursive
+          path: rustdesk-server
+          persist-credentials: false
+
+      - name: Apply p2p patch
+        working-directory: rustdesk-server
+        run: |
+          set -euo pipefail
+          git apply --check ../server/hbbs-p2p-forward/0001-forward-p2p-candidates.patch
+          git apply ../server/hbbs-p2p-forward/0001-forward-p2p-candidates.patch
+          git diff --stat
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install cross
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/cross.tar.gz \
+            https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-gnu.tar.gz
+          tar -xzf /tmp/cross.tar.gz -C /tmp
+          sudo install -m 755 /tmp/cross /usr/local/bin/cross
+          sudo install -m 755 /tmp/cross-util /usr/local/bin/cross-util
+          cross --version
+          docker version
+
+      - name: Build hbbs
+        working-directory: rustdesk-server
+        run: cross build --locked --release --target x86_64-unknown-linux-musl --bin hbbs
+
+      - name: Smoke test and checksum
+        working-directory: rustdesk-server
+        run: |
+          set -euo pipefail
+          bin=target/x86_64-unknown-linux-musl/release/hbbs
+          test -x "$bin"
+          info="$(file "$bin")"
+          echo "$info"
+          echo "$info" | grep -Eq 'statically linked|static-pie linked'
+          if ldd "$bin" >/tmp/ldd.txt 2>/tmp/ldd.err; then
+            echo "ldd listed dynamic libraries:"
+            cat /tmp/ldd.txt
+            exit 1
+          fi
+          cat /tmp/ldd.err
+          grep -q 'not a dynamic executable' /tmp/ldd.err
+          "$bin" --help > /tmp/hbbs-help.txt
+          grep -q hbbs /tmp/hbbs-help.txt
+          cp "$bin" "$RUNNER_TEMP/hbbs"
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum hbbs | tee hbbs.sha256.txt
+          )
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hbbs-p2p-linux-x86_64-musl
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/hbbs
+            ${{ runner.temp }}/hbbs.sha256.txt

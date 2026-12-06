@@ -1,0 +1,255 @@
+diff --git a/src/main.rs b/src/main.rs
+index d422c3c..ec63e2b 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -17,6 +17,7 @@ fn main() -> ResultType<()> {
+         "-c --config=[FILE] +takes_value 'Sets a custom config file'
+         -b, --bind=[IP] 'Sets the IP address to bind to (default: all interfaces)'
+         -p, --port=[NUMBER(default={RENDEZVOUS_PORT})] 'Sets the listening port'
++        -P, --extra-ports=[PORTS] 'Additional rendezvous ports, comma-separated. Each gets UDP, TCP, and TCP on port-1 for the NAT test'
+         -s, --serial=[NUMBER(default=0)] '[DEPRECATED] Sets configure update serial number'
+         -R, --rendezvous-servers=[HOSTS] '[DEPRECATED] Sets rendezvous servers, separated by comma'
+         -u, --software-url=[URL] '[DEPRECATED] Sets download url of RustDesk software of newest version'
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 754fdc8..2507a16 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -232,6 +232,10 @@ pub struct RendezvousServer {
+     tcp_seen: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+     // Long-lived registration connections, keyed by the TCP/WS peer address stored on the Peer.
+     tcp_reg: Arc<Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Bytes>>>>,
++    // Extra rendezvous UDP sockets, keyed by the local port a peer registered on.
++    // A reply has to leave from that port: the peer's NAT accepted traffic from it.
++    udp_out: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<(Box<RendezvousMessage>, SocketAddr)>>>>,
++    udp_peer_port: Arc<Mutex<HashMap<SocketAddr, u16>>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -290,6 +294,8 @@ impl RendezvousServer {
+             tcp_out: Arc::new(Mutex::new(HashMap::new())),
+             tcp_seen: Arc::new(Mutex::new(HashMap::new())),
+             tcp_reg: Arc::new(Mutex::new(HashMap::new())),
++            udp_out: Arc::new(Mutex::new(HashMap::new())),
++            udp_peer_port: Arc::new(Mutex::new(HashMap::new())),
+             pm,
+             tx: tx.clone(),
+             relay_servers: Default::default(),
+@@ -312,6 +318,7 @@ impl RendezvousServer {
+         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
+         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
+         let mut listener_console = listen_console(bind_addr, nat_port as _).await?;
++        rs.spawn_extra_ports(bind_addr, port, rmem, &key).await;
+         log::info!("Listening on tcp/udp {}", listener.local_addr()?);
+         log::info!(
+             "Listening on tcp {}, extra port for NAT test",
+@@ -423,10 +430,12 @@ impl RendezvousServer {
+                 Some(data) = rx.recv() => {
+                     match data {
+                         Data::Msg(msg, addr) => {
+-                            if !self.deliver_tcp(&msg, addr).await
+-                                && !self.tcp_observed(addr).await
+-                            {
+-                                allow_err!(socket.send(msg.as_ref(), addr).await);
++                            let tcp = self.deliver_tcp(&msg, addr).await
++                                || self.tcp_observed(addr).await;
++                            if !tcp {
++                                if let Err(msg) = self.send_extra_udp(msg, addr).await {
++                                    allow_err!(socket.send(msg.as_ref(), addr).await);
++                                }
+                             }
+                         }
+                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+@@ -510,6 +519,9 @@ impl RendezvousServer {
+         socket: &mut FramedSocket,
+         key: &str,
+     ) -> ResultType<()> {
++        if let Some(local) = socket.local_addr() {
++            self.note_udp_peer(addr, local.port()).await;
++        }
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+@@ -1397,6 +1409,114 @@ impl RendezvousServer {
+         Ok(())
+     }
+ 
++    async fn note_udp_peer(&self, addr: SocketAddr, port: u16) {
++        let mut map = self.udp_peer_port.lock().await;
++        for key in Self::addr_keys(addr) {
++            if map.len() < 10_000 || map.contains_key(&key) {
++                map.insert(key, port);
++            }
++        }
++    }
++
++    /// Sends on the extra UDP socket this peer registered to. `Err` is the message
++    /// when that peer is on the primary socket and the caller should send it there.
++    async fn send_extra_udp(
++        &self,
++        msg: Box<RendezvousMessage>,
++        addr: SocketAddr,
++    ) -> Result<(), Box<RendezvousMessage>> {
++        let port = {
++            let map = self.udp_peer_port.lock().await;
++            Self::addr_keys(addr)
++                .iter()
++                .find_map(|key| map.get(key).copied())
++        };
++        let Some(port) = port else {
++            return Err(msg);
++        };
++        let tx = {
++            let map = self.udp_out.lock().await;
++            map.get(&port).cloned()
++        };
++        let Some(tx) = tx else {
++            return Err(msg);
++        };
++        tx.send((msg, addr)).map_err(|err| err.0 .0)
++    }
++
++    async fn spawn_extra_ports(&self, bind_addr: Option<IpAddr>, primary: i32, rmem: usize, key: &str) {
++        let ports = parse_extra_ports(primary, &get_arg("extra-ports"));
++        if ports.is_empty() {
++            return;
++        }
++        log::info!("p2p: extra rendezvous ports {ports:?}");
++        for port in ports.clone() {
++            match create_udp_listener(bind_addr, port, rmem).await {
++                Ok(mut socket) => {
++                    let local = socket.local_addr().map(|addr| addr.port()).unwrap_or(port as u16);
++                    let (tx, mut rx) = mpsc::unbounded_channel();
++                    self.udp_out.lock().await.insert(local, tx);
++                    let mut rs = self.clone();
++                    let key = key.to_owned();
++                    tokio::spawn(async move {
++                        loop {
++                            tokio::select! {
++                                res = socket.next() => {
++                                    match res {
++                                        Some(Ok((bytes, addr))) => {
++                                            if let Err(err) = rs.handle_udp(&bytes, addr.into(), &mut socket, &key).await {
++                                                log::error!("p2p: udp {local}: {err}");
++                                            }
++                                        }
++                                        Some(Err(err)) => {
++                                            log::error!("p2p: udp {local} closed: {err}");
++                                            break;
++                                        }
++                                        None => break,
++                                    }
++                                }
++                                Some((msg, addr)) = rx.recv() => {
++                                    allow_err!(socket.send(msg.as_ref(), addr).await);
++                                }
++                            }
++                        }
++                    });
++                    log::info!("p2p: listening udp {local}");
++                }
++                Err(err) => log::error!("p2p: udp {port} not listening: {err}"),
++            }
++            match create_tcp_listener(bind_addr, port).await {
++                Ok(listener) => {
++                    let rs = self.clone();
++                    let key = key.to_owned();
++                    tokio::spawn(async move {
++                        extra_tcp_loop(rs, listener, key, port).await;
++                    });
++                    log::info!("p2p: listening tcp {port}");
++                }
++                Err(err) => log::error!("p2p: tcp {port} not listening: {err}"),
++            }
++            let nat = port - 1;
++            if nat > 0
++                && nat != primary
++                && nat != primary - 1
++                && nat != primary + 2
++                && !ports.contains(&nat)
++            {
++                match create_tcp_listener(bind_addr, nat).await {
++                    Ok(listener) => {
++                        let rs = self.clone();
++                        tokio::spawn(async move {
++                            extra_nat_loop(rs, listener, nat).await;
++                        });
++                        log::info!("p2p: listening tcp {nat} for NAT test");
++                    }
++                    Err(err) => log::error!("p2p: tcp {nat} nat-test not listening: {err}"),
++                }
++            }
++        }
++    }
++
+     fn addr_keys(addr: SocketAddr) -> [SocketAddr; 2] {
+         let v4 = try_into_v4(addr);
+         [v4, addr]
+@@ -1974,6 +2094,51 @@ async fn send_rk_res(
+     socket.send(&msg_out, addr).await
+ }
+ 
++fn parse_extra_ports(primary: i32, raw: &str) -> Vec<i32> {
++    let reserved = [primary - 1, primary, primary + 2];
++    let mut ports = Vec::new();
++    for item in raw.split([',', ' ', ';']) {
++        let Ok(port) = item.trim().parse::<i32>() else {
++            continue;
++        };
++        if port <= 0 || port > u16::MAX as i32 || reserved.contains(&port) || ports.contains(&port) {
++            continue;
++        }
++        ports.push(port);
++    }
++    ports
++}
++
++async fn extra_tcp_loop(rs: RendezvousServer, mut listener: TcpListener, key: String, port: i32) {
++    loop {
++        match listener.accept().await {
++            Ok((stream, addr)) => {
++                stream.set_nodelay(true).ok();
++                rs.handle_listener(stream, addr, &key, false).await;
++            }
++            Err(err) => {
++                log::error!("p2p: tcp {port} accept: {err}");
++                break;
++            }
++        }
++    }
++}
++
++async fn extra_nat_loop(rs: RendezvousServer, mut listener: TcpListener, port: i32) {
++    loop {
++        match listener.accept().await {
++            Ok((stream, addr)) => {
++                stream.set_nodelay(true).ok();
++                rs.handle_listener2(stream, addr).await;
++            }
++            Err(err) => {
++                log::error!("p2p: tcp {port} nat-test accept: {err}");
++                break;
++            }
++        }
++    }
++}
++
+ async fn create_udp_listener(
+     bind_addr: Option<IpAddr>,
+     port: i32,
+@@ -2046,6 +2211,16 @@ mod tests {
+         assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
+     }
+ 
++    #[test]
++    fn extra_ports_skip_the_primary_group() {
++        assert_eq!(
++            parse_extra_ports(21116, "31116, 443, 21116, 21115, 21118, 3478, 8443"),
++            vec![31116, 443, 3478, 8443]
++        );
++        assert!(parse_extra_ports(21116, "").is_empty());
++        assert!(parse_extra_ports(21116, "0, -1, no").is_empty());
++    }
++
+     #[test]
+     fn same_host_relay_uses_the_configured_port() {
+         let configured = "82.108.73.185:31117";

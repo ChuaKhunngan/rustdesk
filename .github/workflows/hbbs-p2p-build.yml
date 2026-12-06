@@ -49,6 +49,8 @@ jobs:
           git apply ../server/hbbs-p2p-forward/0002-tcp-ws-register.patch
           git apply --check ../server/hbbs-p2p-forward/0003-forward-direct-candidates.patch
           git apply ../server/hbbs-p2p-forward/0003-forward-direct-candidates.patch
+          git apply --check ../server/hbbs-p2p-forward/0004-tcp-sink-for-replies.patch
+          git apply ../server/hbbs-p2p-forward/0004-tcp-sink-for-replies.patch
           git diff --stat
 
       - name: Install Rust

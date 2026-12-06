@@ -59,6 +59,8 @@ git apply --check /path/to/0002-tcp-ws-register.patch
 git apply /path/to/0002-tcp-ws-register.patch
 git apply --check /path/to/0003-forward-direct-candidates.patch
 git apply /path/to/0003-forward-direct-candidates.patch
+git apply --check /path/to/0004-tcp-sink-for-replies.patch
+git apply /path/to/0004-tcp-sink-for-replies.patch
 cargo build --release --bin hbbs
 ```
 
@@ -76,6 +78,8 @@ Clients that cannot use UDP (`Use WebSocket`, or UDP disabled) connect to TCP 21
 An empty frame every 20 seconds is the heartbeat. The `RegisterPk` OK sets `keep_alive` to 60 seconds, which this client turns into a 90 second receive timeout. UDP peers are still reached only by UDP.
 
 `0003-forward-direct-candidates.patch` copies protobuf field 20 from `PunchHoleRequest` onto `PunchHole` and from `PunchHoleSent` onto `PunchHoleResponse`, and puts the source IP in field 21 of `TestNatResponse`. Those numbers are not in the stock schema. Old clients ignore them. Without this patch a new client still punches; the LAN list and the egress IP are simply dropped.
+
+`0004-tcp-sink-for-replies.patch` keeps the write half of every TCP/WS connection until that connection closes and sends punch and relay replies on it. A missing sink is logged as `p2p: no TCP sink for …, not sending UDP`. Those replies are not written to the UDP socket, whose source port is 21116 and is blocked on the way back to a client that dialed 31116.
 
 Replace only the hbbs binary. Keep the unit, keys, database, and arguments. Confirm UDP 21116 is open, then restart hbbs. hbbr stays as it is.
 

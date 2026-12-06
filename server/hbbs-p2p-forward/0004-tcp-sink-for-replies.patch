@@ -1,0 +1,226 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index a2c5a29..dcd39e7 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -185,6 +185,9 @@ struct Inner {
+ #[derive(Clone)]
+ pub struct RendezvousServer {
+     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
++    // Every accepted TCP/WS connection, kept until the socket closes. Sends do not remove it.
++    tcp_out: Arc<Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Bytes>>>>,
++    tcp_seen: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+     // Long-lived registration connections, keyed by the TCP/WS peer address stored on the Peer.
+     tcp_reg: Arc<Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Bytes>>>>,
+     pm: PeerMap,
+@@ -242,6 +245,8 @@ impl RendezvousServer {
+         };
+         let mut rs = Self {
+             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
++            tcp_out: Arc::new(Mutex::new(HashMap::new())),
++            tcp_seen: Arc::new(Mutex::new(HashMap::new())),
+             tcp_reg: Arc::new(Mutex::new(HashMap::new())),
+             pm,
+             tx: tx.clone(),
+@@ -376,12 +381,9 @@ impl RendezvousServer {
+                 Some(data) = rx.recv() => {
+                     match data {
+                         Data::Msg(msg, addr) => {
+-                            let tx = self.tcp_reg.lock().await.get(&try_into_v4(addr)).cloned();
+-                            if let Some(tx) = tx {
+-                                if let Ok(bytes) = msg.write_to_bytes() {
+-                                    tx.send(Bytes::from(bytes)).ok();
+-                                }
+-                            } else {
++                            if !self.deliver_tcp(&msg, addr).await
++                                && !self.tcp_observed(addr).await
++                            {
+                                 allow_err!(socket.send(msg.as_ref(), addr).await);
+                             }
+                         }
+@@ -594,6 +596,15 @@ impl RendezvousServer {
+                     msg_out.set_test_nat_response(res);
+                     socket.send(&msg_out, addr).await?;
+                 }
++                Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
++                    let addr_b = AddrMangle::decode(&rr.socket_addr);
++                    rr.socket_addr = Default::default();
++                    let mut msg_out = RendezvousMessage::new();
++                    msg_out.set_relay_response(rr);
++                    if !self.deliver_tcp(&msg_out, addr_b).await {
++                        log::info!("p2p: no TCP sink for relay response to {addr_b}, not sending UDP");
++                    }
++                }
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
+                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
+                 }
+@@ -648,10 +659,6 @@ impl RendezvousServer {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+-                    // there maybe several attempt, so sink can be none
+-                    if let Some(sink) = sink.take() {
+-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+-                    }
+                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
+                     return true;
+                 }
+@@ -663,10 +670,6 @@ impl RendezvousServer {
+                         );
+                         return false;
+                     }
+-                    // there maybe several attempt, so sink can be none
+-                    if let Some(sink) = sink.take() {
+-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+-                    }
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
+@@ -701,6 +704,7 @@ impl RendezvousServer {
+                     }
+                     msg_out.set_relay_response(rr);
+                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
++                    return true;
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                     allow_err!(self.handle_hole_sent(phs, addr, None, false).await);
+@@ -972,6 +976,7 @@ impl RendezvousServer {
+         mut incoming: Pin<Box<dyn Stream<Item = std::io::Result<BytesMut>> + Send>>,
+     ) {
+         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Bytes>();
++        self.remember_tcp(addr, out_tx.clone()).await;
+         let mut registered_id: Option<String> = None;
+         let mut hb = interval(Duration::from_secs(20));
+         hb.set_missed_tick_behavior(hbb_common::tokio::time::MissedTickBehavior::Delay);
+@@ -1015,6 +1020,7 @@ impl RendezvousServer {
+                 }
+             }
+         }
++        self.forget_tcp(addr).await;
+         self.tcp_reg.lock().await.remove(&try_into_v4(addr));
+         if let Some(id) = registered_id {
+             self.expire_tcp_registration(&id, addr).await;
+@@ -1101,12 +1107,7 @@ impl RendezvousServer {
+         }
+         put_unknown_len(&mut p, DIRECT_FIELD, direct);
+         msg_out.set_punch_hole_response(p);
+-        if let Some(socket) = socket {
+-            socket.send(&msg_out, addr_a).await?;
+-        } else {
+-            self.send_to_tcp(msg_out, addr_a).await;
+-        }
+-        Ok(())
++        self.reply_to_requester(msg_out, addr_a, socket).await
+     }
+ 
+     #[inline]
+@@ -1134,10 +1135,26 @@ impl RendezvousServer {
+         };
+         p.set_is_local(true);
+         msg_out.set_punch_hole_response(p);
++        self.reply_to_requester(msg_out, addr_a, socket).await
++    }
++
++    async fn reply_to_requester<'a>(
++        &self,
++        msg: RendezvousMessage,
++        addr: SocketAddr,
++        socket: Option<&'a mut FramedSocket>,
++    ) -> ResultType<()> {
++        if self.deliver_tcp(&msg, addr).await {
++            return Ok(());
++        }
++        if self.tcp_observed(addr).await {
++            log::info!("p2p: no TCP sink for {addr}, not sending UDP");
++            return Ok(());
++        }
+         if let Some(socket) = socket {
+-            socket.send(&msg_out, addr_a).await?;
++            socket.send(&msg, addr).await?;
+         } else {
+-            self.send_to_tcp(msg_out, addr_a).await;
++            log::info!("p2p: no TCP sink for {addr}, not sending UDP");
+         }
+         Ok(())
+     }
+@@ -1283,11 +1300,8 @@ impl RendezvousServer {
+     }
+ 
+     #[inline]
+-    async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
+-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+-        tokio::spawn(async move {
+-            Self::send_to_sink(&mut tcp, msg).await;
+-        });
++    async fn send_to_tcp(&self, msg: RendezvousMessage, addr: SocketAddr) {
++        let _ = self.deliver_tcp(&msg, addr).await;
+     }
+ 
+     #[inline]
+@@ -1308,15 +1322,64 @@ impl RendezvousServer {
+ 
+     #[inline]
+     async fn send_to_tcp_sync(
+-        &mut self,
++        &self,
+         msg: RendezvousMessage,
+         addr: SocketAddr,
+     ) -> ResultType<()> {
+-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+-        Self::send_to_sink(&mut sink, msg).await;
++        let _ = self.deliver_tcp(&msg, addr).await;
+         Ok(())
+     }
+ 
++    fn addr_keys(addr: SocketAddr) -> [SocketAddr; 2] {
++        let v4 = try_into_v4(addr);
++        [v4, addr]
++    }
++
++    async fn remember_tcp(&self, addr: SocketAddr, tx: mpsc::UnboundedSender<Bytes>) {
++        let mut out = self.tcp_out.lock().await;
++        let mut seen = self.tcp_seen.lock().await;
++        let now = Instant::now();
++        for key in Self::addr_keys(addr) {
++            out.insert(key, tx.clone());
++            seen.insert(key, now);
++        }
++    }
++
++    async fn forget_tcp(&self, addr: SocketAddr) {
++        let mut out = self.tcp_out.lock().await;
++        for key in Self::addr_keys(addr) {
++            out.remove(&key);
++        }
++    }
++
++    async fn tcp_observed(&self, addr: SocketAddr) -> bool {
++        let seen = self.tcp_seen.lock().await;
++        Self::addr_keys(addr).iter().any(|key| seen.contains_key(key))
++    }
++
++    /// Write to the TCP/WS connection that presented `addr`. Never removes the sink.
++    /// Returns false when there is nothing to write; logs if this address was a TCP peer.
++    async fn deliver_tcp(&self, msg: &RendezvousMessage, addr: SocketAddr) -> bool {
++        let Ok(bytes) = msg.write_to_bytes() else {
++            return false;
++        };
++        let out = self.tcp_out.lock().await;
++        for key in Self::addr_keys(addr) {
++            if let Some(tx) = out.get(&key) {
++                if tx.send(Bytes::from(bytes)).is_err() {
++                    log::info!("p2p: TCP sink for {addr} is closed");
++                }
++                return true;
++            }
++        }
++        drop(out);
++        if self.tcp_observed(addr).await {
++            log::info!("p2p: no TCP sink for {addr}, not sending UDP");
++            return true;
++        }
++        false
++    }
++
+     #[inline]
+     async fn handle_tcp_punch_hole_request(
+         &mut self,

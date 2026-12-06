@@ -1616,6 +1616,15 @@ impl Client {
             connect_timeout = connect_timeout.clamp(floor, 4_000);
         }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
+        log::info!(
+            "p2p: after punch is_local={is_local} peer={peer} relay={relay_server} candidates={}",
+            peer_targets.len()
+        );
+        let mut peer_targets = peer_targets;
+        if is_local && peer.port() > 0 && !peer_targets.contains(&peer) {
+            log::info!("p2p: trying LAN {peer} from the rendezvous local address");
+            peer_targets.insert(0, peer);
+        }
         let start = std::time::Instant::now();
 
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
@@ -2102,17 +2111,25 @@ impl Client {
                 ..Default::default()
             });
             socket.send(&msg_out).await?;
+            log::info!("p2p: relay request sent, waiting up to 4s for the response");
 
             if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(4_000)).await
             {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
                         bail!(rs.refuse_reason);
                     }
+                    log::info!("p2p: relay response received");
                     succeed = true;
                     break;
                 }
+            } else if !relay_server.is_empty() {
+                log::info!(
+                    "p2p: no relay response, connecting to hbbr {relay_server} directly"
+                );
+                succeed = true;
+                break;
             }
         }
         if !succeed {

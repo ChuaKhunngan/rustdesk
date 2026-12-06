@@ -440,8 +440,69 @@ fn local_lan_sockets(udp_port: u16) -> Vec<SocketAddr> {
             }
         }
     }
+    if out.is_empty() {
+        if let Some(ip) = outbound_lan_ip() {
+            out.push(SocketAddr::new(ip, udp_port));
+            log::info!("p2p: LAN address without a default gateway: {ip}:{udp_port}");
+        }
+    }
     out.truncate(8);
     out
+}
+
+fn outbound_lan_ip() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    is_lan_ip(ip).then_some(ip)
+}
+
+fn gateway_fallback() -> Option<Ipv4Addr> {
+    routing_table_gateway(&routing_table_text())
+}
+
+fn routing_table_text() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+        {
+            return String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("route")
+            .args(["print", "-4"])
+            .output()
+        {
+            return String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+    }
+    String::new()
+}
+
+fn routing_table_gateway(text: &str) -> Option<Ipv4Addr> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("gateway:") {
+            if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    return Some(ip);
+                }
+            }
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
+            if let Ok(ip) = cols[2].parse::<Ipv4Addr>() {
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
 }
 
 struct EgressSample {
@@ -695,7 +756,10 @@ fn discover() -> Discover {
         },
         Err(err) => {
             log::info!("p2p: no default gateway: {err}");
-            None
+            gateway_fallback().map(|ip| {
+                log::info!("p2p: default gateway {ip} from the routing table");
+                ip
+            })
         }
     };
     let mut found = Discover {
@@ -1196,5 +1260,20 @@ mod tests {
             .with_peer_targets(info.targets());
         assert_eq!(plan.lan, info.lan);
         assert!(plan.exact.iter().any(|addr| addr.ip().to_string() == "182.93.37.138"));
+    }
+
+    #[test]
+    fn routing_table_gateway_reads_macos_and_windows() {
+        let macos = "destination: default\ngateway: 192.168.0.1\ninterface: en0\n";
+        assert_eq!(
+            routing_table_gateway(macos),
+            Some(Ipv4Addr::new(192, 168, 0, 1))
+        );
+        let windows = "Network Destination        Netmask          Gateway\n          0.0.0.0          0.0.0.0     10.1.1.1\n";
+        assert_eq!(
+            routing_table_gateway(windows),
+            Some(Ipv4Addr::new(10, 1, 1, 1))
+        );
+        assert_eq!(routing_table_gateway("gateway: 0.0.0.0\n"), None);
     }
 }
